@@ -1,0 +1,27 @@
+name: Test Divar access
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install playwright
+      - run: playwright install --with-deps chromium
+      - name: Plain HTTP checks
+        run: |
+          curl -s -o /dev/null -m 30 -w "divar.ir: HTTP %{http_code}\n" https://divar.ir/ || echo "divar.ir: FAILED"
+          curl -s -o /dev/null -m 15 -w "api.telegram.org: HTTP %{http_code}\n" https://api.telegram.org/ || echo "telegram: FAILED"
+      - name: Browser check
+        run: python check_divar.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug
+          path: debug.png
+          if-no-files-found: ignore
