@@ -1,0 +1,27 @@
+{
+  "db_file": "cars.db",
+  "searches": [
+    {
+      "name": "Shiraz cars 1.5-30 billion",
+      "enabled": true,
+      "url": "https://divar.ir/s/shiraz/car?car_body_type=ALL_POSSIBLE_OPTIONS%2C&motor_status=healthy&price=1500000000-30000000000&production-year=1370-1405&usage=0-10000000",
+      "selectors": {
+        "card": "article.kt-post-card",
+        "title": "h2.kt-post-card__title",
+        "price": "div.kt-post-card__description:nth-of-type(2)"
+      },
+      "scrolls": 3,
+      "min_price": 1000000000,
+      "exclude_words": [
+        "اجاره",
+        "تعویض"
+      ],
+      "drop_pct": 3,
+      "deal_pct": 0,
+      "alert_on_first_run": false
+    }
+  ],
+  "analysis": {
+    "alert_discount_pct": 5
+  }
+}

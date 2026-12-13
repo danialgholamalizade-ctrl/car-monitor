@@ -1,0 +1,466 @@
+"""
+Peer-price analysis for car listings.
+
+For each listing seen in the latest scan this module
+  1. opens the ad page and reads its fields (model, year, mileage, color, engine/body status, description),
+  2. compares the price with listings of the same model, similar year and similar mileage in the database,
+  3. sends a message (link + numbers + description + risk notes) when the price is clearly below its peers.
+
+Nothing here depends on CSS selectors except an optional description selector: fields are read from the
+visible text of the page by their Persian labels, so it tolerates layout changes better. The labels are
+configurable in LABELS below.
+"""
+import random
+import html
+import re
+import statistics
+import sys
+import time
+from datetime import datetime, timedelta
+
+DEFAULTS = {
+    "enabled": True,
+    "max_details_per_run": 30,      # ad pages opened per search per run (30 = every ad on the results page)
+    "detail_delay": [8, 20],        # random pause in seconds between ad pages
+    "min_peers": 5,                 # comparable ads needed before a comparison is trusted
+    "year_tolerance": 1,            # peers may differ by this many years
+    "km_tolerance_pct": 40,         # ...and by this percent of mileage (but at least km_tolerance_min)
+    "km_tolerance_min": 30000,
+    "alert_discount_pct": 5,        # alert when price is at least this percent below the peer median
+    "peer_max_age_days": 10,        # compare only with ads seen in the last N days (inflation); 0 = use all
+    "use_coarse": False,            # True = when an exact model has too few peers, compare with the model family (less reliable)
+    "coarse_min_peers": 8,          # ...but demand more peers, because trims/versions differ in price
+    "coarse_discount_pct": 10,      # ...and a bigger discount before alerting
+    "skip_damaged": True,           # crashed/hit/scrap cars are cheap for a reason: never alert on them or use them as peers
+}
+
+DAMAGE_WORDS = ("تصادف", "ضربه", "اوراق")
+
+
+def is_damaged(body, chassis, flags):
+    """True when the structured body/chassis fields or the detected flags say the car was crashed or hit."""
+    t = norm(" ".join(x or "" for x in (body, chassis, flags)))
+    return any(w in t for w in DAMAGE_WORDS)
+
+
+NEW_COLUMNS = {
+    "model_key": "TEXT", "year": "INTEGER", "km": "INTEGER", "color": "TEXT", "engine": "TEXT",
+    "body": "TEXT", "chassis": "TEXT", "flags": "TEXT", "description": "TEXT",
+    "details_at": "TEXT", "alerted": "INTEGER DEFAULT 0", "detail_tries": "INTEGER DEFAULT 0",
+}
+MAX_DETAIL_TRIES = 3          # an ad page that stays incomplete is retried this many times, then given up
+READY_TEXT = "کارکرد"         # label that must be on the page before it is read
+READY_TIMEOUT_MS = 15000
+
+# label on the ad page -> key. A label is matched when a line equals it (value on the next line)
+# or starts with "label:" (value after the colon).
+LABELS = {
+    "brand": ["برند و مدل", "برند و تیپ", "برند"],
+    "year": ["مدل (سال تولید)", "سال تولید"],
+    "km": ["کارکرد"],
+    "color": ["رنگ"],
+    "engine": ["وضعیت موتور", "موتور"],
+    "body": ["وضعیت بدنه", "بدنه"],
+    "chassis": ["وضعیت شاسی ها", "وضعیت شاسی"],
+}
+
+# Words that often explain a low price. Matched on normalized text; negations ("بدون تصادف") are skipped.
+FLAG_WORDS = [
+    "تصادف", "دوررنگ", "دور رنگ", "تمام رنگ", "رنگ شده", "رنگ شدگی", "صافکاری", "خسارت",
+    "آسیب دیده", "اوراقی", "وکالتی", "بدون سند", "سند مشکل", "تعمیر موتور", "موتور تعمیر",
+    "موتور عوض", "گیربکس تعمیر", "شاسی خورده",
+]
+NEGATORS_BEFORE = ("بدون", "بی ", "عدم", "هیچ")
+NEGATORS_AFTER = ("ندارد", "نداره", "نشده", "نخورده", "نکرده", "نیست", "ندیده")
+_NOISE = re.compile(r"مدل|فروش|فوری|معاوضه|اتوماتیک|دنده|فول|سالم|تمیز|صفر|کارکرد|رنگ|بیمه")
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
+
+
+# ---------- text helpers ----------
+def norm(text):
+    """Latin digits, Persian letters, ZWNJ -> space, collapsed spaces (newlines kept)."""
+    t = (text or "").translate(_DIGITS).replace("‌", " ").replace("ي", "ی").replace("ك", "ک")
+    return "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in t.splitlines())
+
+
+_FA = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def fa(x):
+    """Persian digits for display."""
+    return str(x).translate(_FA)
+
+
+def fmt_short(v):
+    """2390000000 -> '۲٫۳۹ میلیارد', 450000000 -> '۴۵۰ میلیون'."""
+    if v >= 1_000_000_000:
+        n = f"{v / 1e9:.2f}".rstrip("0").rstrip(".").replace(".", "٫")
+        return fa(n) + " میلیارد"
+    return fa(f"{round(v / 1e6):,}".replace(",", "٬")) + " میلیون"
+
+
+def fmt_km(n):
+    return fa(f"{int(n):,}".replace(",", "٬"))
+
+
+def esc(x):
+    return html.escape(str(x), quote=False)
+
+
+def fmt_toman(v):
+    if v >= 1_000_000_000:
+        b, rest = divmod(int(v), 1_000_000_000)
+        return f"{b} میلیارد" + (f" و {rest // 1_000_000} میلیون" if rest >= 1_000_000 else "") + " تومان"
+    return f"{int(v) // 1_000_000:,} میلیون تومان"
+
+
+def extract_fields(text):
+    """Read labelled fields from page text. Handles three layouts:
+       "label: value" on one line, "label" then "value" on the next line, and a run of
+       several labels in a row followed by their values in the same order (Divar's top block)."""
+    lines = [ln for ln in norm(text).splitlines() if ln]
+    labmap = {norm(lab): key for key, labs in LABELS.items() for lab in labs}
+    is_label = [labmap.get(ln) for ln in lines]
+    out = {}
+    for i, ln in enumerate(lines):
+        key = is_label[i]
+        if key:
+            if key in out:
+                continue
+            s = i
+            while s > 0 and is_label[s - 1]:
+                s -= 1
+            e = i
+            while e + 1 < len(lines) and is_label[e + 1]:
+                e += 1
+            idx = e + 1 + (i - s)  # a single label gives i + 1
+            if idx < len(lines):
+                out[key] = lines[idx]
+            continue
+        for lab, k in labmap.items():
+            if k not in out and ln.startswith(lab) and ln[len(lab):len(lab) + 1] in (":", "："):
+                val = ln[len(lab) + 1:].strip()
+                if val:
+                    out[k] = val
+                break
+    return out
+
+
+def parse_year(val):
+    """Solar Hijri year. Imported cars show only a Gregorian year (e.g. 2015); that is converted
+    (minus 621, accurate to within a year, which the peer tolerance absorbs)."""
+    t = norm(val)
+    m = re.search(r"(?<!\d)(13\d{2}|14\d{2})(?!\d)", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)", t)
+    return int(m.group(1)) - 621 if m else None
+
+
+def parse_km(val):
+    if not val:
+        return None
+    t = norm(val)
+    if "صفر" in t:
+        return 0
+    t = re.sub(r"(?<=\d)[٬٫,،.](?=\d{3}(?!\d))", "", t).replace("٫", ".")
+    m = re.search(r"\d+(?:\.\d+)?", t)
+    if not m:
+        return None
+    n = float(m.group(0))
+    return int(n * 1000) if "هزار" in t else int(n)
+
+
+def find_flags(text):
+    t = norm(text)
+    found = []
+    for w in FLAG_WORDS:
+        for m in re.finditer(re.escape(w), t):
+            before, after = t[max(0, m.start() - 12):m.start()], t[m.end():m.end() + 14]
+            if any(n in before for n in NEGATORS_BEFORE) or any(n in after for n in NEGATORS_AFTER):
+                continue
+            found.append(w)
+            break
+    return found
+
+
+def make_model_key(brand_field, title):
+    s = norm(brand_field or title or "").lower()
+    s = re.sub(r"(?<!\d)(13\d{2}|14\d{2}|19\d{2}|20\d{2})(?!\d)", " ", s)
+    s = re.sub(r"[،,:؛\-_()/|.]", " ", s)
+    s = _NOISE.sub(" ", s)
+    return normalize_key(s.split()[:4])
+
+
+def normalize_key(toks):
+    """Brand and model stay in front; the trim words after them are sorted, so that
+    'پژو 207i ای پانوراما' and 'پژو 207i پانوراما ای' (same trim, different word order) become one model."""
+    toks = list(toks)
+    return " ".join(toks[:2] + sorted(toks[2:])) or None
+
+
+DESC_STOP_PREFIXES = ("گزارش آگهی", "آگهی های مشابه", "یادداشت", "اطلاعات تماس", "خودرو سواری و وانت",
+                      "ثبت آگهی", "پشتیبانی", "ارزیابی قیمت", "بررسی و کارشناسی")
+
+
+def extract_description(text):
+    """Lines under the 'توضیحات' heading, up to the next page section."""
+    raw = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    for i, ln in enumerate(raw):
+        if norm(ln) == "توضیحات":
+            out = []
+            for nxt in raw[i + 1:i + 31]:
+                if any(norm(nxt).startswith(p) for p in DESC_STOP_PREFIXES):
+                    break
+                out.append(nxt)
+            return "\n".join(out)[:1500]
+    return ""
+
+
+def guess_description(text):
+    """Fallback when there is no 'توضیحات' heading: the longest line, ignoring known interface notes."""
+    lines = [ln.strip() for ln in (text or "").splitlines()
+             if len(ln.strip()) >= 40 and "یادداشت" not in ln]
+    return max(lines, key=len) if lines else ""
+
+
+# ---------- database ----------
+def ensure_schema(db):
+    have = {r[1] for r in db.execute("PRAGMA table_info(listings)")}
+    for col, typ in NEW_COLUMNS.items():
+        if col not in have:
+            db.execute(f"ALTER TABLE listings ADD COLUMN {col} {typ}")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 1:   # one-time: merge keys that differ only in word order
+        for (key,) in db.execute("SELECT DISTINCT model_key FROM listings WHERE model_key IS NOT NULL").fetchall():
+            new = normalize_key(key.split())
+            if new != key:
+                db.execute("UPDATE listings SET model_key=? WHERE model_key=?", (new, key))
+        db.execute("PRAGMA user_version=1")
+    db.commit()
+
+
+def peer_cutoff(now, days):
+    """ISO timestamp 'days' before now, or None when the age filter is off or 'now' is not an ISO timestamp."""
+    if not days:
+        return None
+    try:
+        return (datetime.fromisoformat(now) - timedelta(days=days)).isoformat(timespec="seconds")
+    except (ValueError, TypeError):
+        return None
+
+
+def coarse_key(model_key):
+    """Model family: first two words ('پژو 206 تیپ 5' -> 'پژو 206'); three when the second is a short word ('ام جی 5')."""
+    toks = (model_key or "").split()
+    if len(toks) <= 2:
+        return " ".join(toks) or None
+    n = 3 if len(toks[1]) <= 2 and not toks[1].isdigit() else 2
+    return " ".join(toks[:n])
+
+
+def get_peers(db, rec, an, now=None, coarse=False):
+    return [p for p, _ in get_peer_rows(db, rec, an, now, coarse)]
+
+
+def get_peer_rows(db, rec, an, now=None, coarse=False):
+    """Prices of comparable ads (same model, similar year and mileage) seen within the last peer_max_age_days.
+    coarse=True widens 'same model' to 'same model family' (any trim/version)."""
+    if rec["year"] is None or rec["km"] is None:
+        return []  # without year and mileage there is nothing reliable to compare against
+    peers = []
+    if coarse:
+        fam = coarse_key(rec["model_key"])
+        if not fam:
+            return []
+        sql = ("SELECT last_price, year, km, body, chassis, flags FROM listings WHERE (model_key=? OR substr(model_key,1,?)=?) "
+               "AND id!=? AND last_price IS NOT NULL")
+        args = [fam, len(fam) + 1, fam + " ", rec["id"]]
+    else:
+        sql = ("SELECT last_price, year, km, body, chassis, flags FROM listings "
+               "WHERE model_key=? AND id!=? AND last_price IS NOT NULL")
+        args = [rec["model_key"], rec["id"]]
+    cutoff = peer_cutoff(now, an.get("peer_max_age_days"))
+    if cutoff:
+        sql += " AND last_seen>=?"
+        args.append(cutoff)
+    for price, year, km, body, chassis, flags in db.execute(sql, args):
+        if year is None or km is None:
+            continue  # ads whose page could not be read are never used as peers
+        if an.get("skip_damaged") and is_damaged(body, chassis, flags):
+            continue  # a crashed car's price says nothing about the price of a healthy one
+        if abs(year - rec["year"]) > an["year_tolerance"]:
+            continue
+        if abs(km - rec["km"]) > max(an["km_tolerance_min"], an["km_tolerance_pct"] / 100 * rec["km"]):
+            continue
+        peers.append((price, km))
+    return peers
+
+
+def assess(price, peers, min_peers):
+    if len(peers) < min_peers:
+        return None
+    med = statistics.median(peers)
+    return {"median": med, "discount": (med - price) / med, "n": len(peers), "min": min(peers), "max": max(peers)}
+
+
+def evaluate(db, rec, an, now):
+    """Peer comparison for one ad: exact model first, then (optionally) the model family.
+    Returns (assessment or None, discount percent needed for an alert)."""
+    need = an["alert_discount_pct"]
+    rows = get_peer_rows(db, rec, an, now)
+    a = assess(rec["price"], [p for p, _ in rows], an["min_peers"])
+    if a is None and an.get("use_coarse"):
+        rows = get_peer_rows(db, rec, an, now, coarse=True)
+        a = assess(rec["price"], [p for p, _ in rows], an["coarse_min_peers"])
+        if a:
+            a["coarse"] = True
+            need = max(need, an["coarse_discount_pct"])
+    if a:
+        a["km_median"] = statistics.median([k for _, k in rows])
+    return a, need
+
+
+# ---------- fetching ad pages ----------
+def fetch_details(links, description_selector="", delay_range=(8, 20)):
+    from playwright.sync_api import sync_playwright
+
+    out = {}
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(channel="chrome")
+        except Exception:
+            browser = p.chromium.launch()
+        page = browser.new_context(locale="fa-IR").new_page()
+        for i, link in enumerate(links):
+            if i:
+                time.sleep(random.uniform(*delay_range))
+            try:
+                page.goto(link, wait_until="domcontentloaded", timeout=60000)
+                try:  # the page fills in after loading; wait until the spec block is really there
+                    page.wait_for_function(f"document.body && document.body.innerText.includes('{READY_TEXT}')",
+                                           timeout=READY_TIMEOUT_MS)
+                except Exception:
+                    pass  # not found in time: read what is there; run() will retry incomplete pages later
+                page.wait_for_timeout(1500)
+                desc = ""
+                if description_selector:
+                    el = page.query_selector(description_selector)
+                    desc = el.inner_text().strip() if el else ""
+                out[link] = {"text": page.inner_text("body"), "description": desc}
+            except Exception as e:
+                print(f"[detail] failed {link}: {e}", file=sys.stderr)
+        browser.close()
+    return out
+
+
+def parse_detail(title, detail):
+    """Turn raw ad-page text into the structured record stored in the database."""
+    text = detail["text"]
+    f = extract_fields(text)
+    desc = detail.get("description") or extract_description(text) or guess_description(text)
+    structured = []
+    for key, label in (("engine", "موتور"), ("body", "بدنه"), ("chassis", "شاسی")):
+        v = f.get(key)
+        if v and "سالم" not in v:
+            structured.append(f"{label}: {v}")
+    flags = structured + find_flags(desc)
+    return {
+        "model_key": make_model_key(f.get("brand"), title), "year": parse_year(f.get("year")),
+        "km": parse_km(f.get("km")), "color": f.get("color"), "engine": f.get("engine"),
+        "body": f.get("body"), "chassis": f.get("chassis"), "flags": " | ".join(flags),
+        "description": desc, "fields_found": len(f),
+    }
+
+
+# ---------- run ----------
+def format_alert(search, title, link, price, rec, a):
+    """Telegram message (HTML parse mode): readable in five seconds - what car, how much cheaper, how it compares."""
+    pct = fa(f"{a['discount'] * 100:.0f}")
+    L = [f"🟢 <b>{pct}٪ ارزان‌تر از همرده‌ها</b>"]
+    if a.get("coarse"):
+        L.append("ℹ️ <i>مقایسه با کل خانواده‌ی این مدل؛ تیپ‌ها ممکنه فرق کنن</i>")
+    L += ["", f"🚗 <b>{esc(title)}</b>",
+          f"💰 <b>{esc(fmt_short(price))} تومان</b>",
+          f"      همرده‌ها: {esc(fmt_short(a['median']))} تومان",
+          "", "━━━━━━━━━━━━"]
+    days = f" در {fa(a['days'])} روز اخیر" if a.get("days") else ""
+    L.append(f"📊 <b>همرده‌ها</b> · {fa(a['n'])} آگهی{days}")
+    L.append(f"قیمت: {esc(fmt_short(a['min']))} تا {esc(fmt_short(a['max']))}")
+    if a.get("km_median") is not None and rec["km"] is not None:
+        L.append(f"کارکرد میانه: {fmt_km(a['km_median'])} (این ماشین: {fmt_km(rec['km'])})")
+    L += ["━━━━━━━━━━━━", "", "🔧 <b>مشخصات</b>"]
+    for label, val in (("سال", fa(rec["year"]) if rec["year"] else None),
+                       ("کارکرد", fmt_km(rec["km"]) + " کیلومتر" if rec["km"] is not None else None),
+                       ("رنگ", rec["color"]), ("موتور", rec["engine"]), ("بدنه", rec["body"]),
+                       ("شاسی", rec["chassis"])):
+        if val:
+            L.append(f"{label}: {esc(val)}")
+    if rec["flags"]:
+        L += ["", f"⚠️ <b>ریسک:</b> {esc(rec['flags'])}"]
+    if rec["description"]:
+        d = rec["description"].strip()
+        L += ["", "📝 " + esc(d[:300] + ("…" if len(d) > 300 else ""))]
+    L += ["", f'🔗 <a href="{html.escape(link, quote=True)}">باز کردن آگهی در دیوار</a>']
+    return "\n".join(L)
+
+
+def run(db, search, now, an, send, fetcher=fetch_details):
+    """Open details for new ads, then alert on those clearly cheaper than their peers."""
+    pending = db.execute(
+        "SELECT id, link, title, COALESCE(detail_tries, 0) FROM listings "
+        "WHERE search=? AND last_seen=? AND details_at IS NULL AND COALESCE(detail_tries, 0) < ? "
+        "ORDER BY first_seen DESC LIMIT ?",
+        (search["name"], now, MAX_DETAIL_TRIES, an["max_details_per_run"])).fetchall()
+    if pending:
+        details = fetcher([r[1] for r in pending], search.get("description_selector", ""), an["detail_delay"])
+        incomplete = complete = 0
+        for lid, link, title, tries in pending:
+            rec = parse_detail(title, details[link]) if link in details else None
+            if rec is None or rec["year"] is None or rec["km"] is None:
+                # page failed or came back without year/mileage: count the attempt, retry on a later run
+                incomplete += 1
+                tries += 1
+                if rec is not None and tries >= MAX_DETAIL_TRIES:
+                    cols = [k for k in NEW_COLUMNS if k in rec]  # give up: keep what was read
+                    db.execute(f"UPDATE listings SET {', '.join(c + '=?' for c in cols)}, details_at=?, "
+                               f"detail_tries=? WHERE id=?", [rec[c] for c in cols] + [now, tries, lid])
+                else:
+                    db.execute("UPDATE listings SET detail_tries=? WHERE id=?", (tries, lid))
+                continue
+            complete += 1
+            cols = [k for k in NEW_COLUMNS if k in rec]
+            db.execute(f"UPDATE listings SET {', '.join(c + '=?' for c in cols)}, details_at=? WHERE id=?",
+                       [rec[c] for c in cols] + [now, lid])
+        db.commit()
+        print(f"[{search['name']}] details read: {complete} complete, {incomplete} incomplete (of {len(pending)} ads)")
+        if incomplete:
+            print(f"[{search['name']}] NOTE: {incomplete} ad pages had no year/mileage; they will be retried on later "
+                  f"runs (up to {MAX_DETAIL_TRIES} attempts). If it keeps happening, check them with --inspect-ad",
+                  file=sys.stderr)
+
+    alerts = 0
+    # ads seen in the last 24 hours are (re)checked: this retries failed Telegram sends and lets an ad that had
+    # too few peers earlier be evaluated again once more peers have been collected
+    since = peer_cutoff(now, 1)
+    cond, arg = ("last_seen>=?", since) if since else ("last_seen=?", now)
+    rows = db.execute(
+        "SELECT id, title, link, last_price, model_key, year, km, color, engine, body, chassis, flags, description "
+        f"FROM listings WHERE search=? AND {cond} AND alerted=0 AND details_at IS NOT NULL "
+        "AND model_key IS NOT NULL", (search["name"], arg)).fetchall()
+    keys = ("id", "title", "link", "price", "model_key", "year", "km", "color", "engine", "body", "chassis",
+            "flags", "description")
+    for row in rows:
+        rec = dict(zip(keys, row))
+        if an.get("skip_damaged") and is_damaged(rec["body"], rec["chassis"], rec["flags"]):
+            db.execute("UPDATE listings SET alerted=2 WHERE id=?", (rec["id"],))  # 2 = deliberately skipped
+            continue
+        a, need = evaluate(db, rec, an, now)
+        if a and a["discount"] * 100 >= need:
+            a["days"] = an.get("peer_max_age_days")
+            if send(format_alert(search, rec["title"], rec["link"], rec["price"], rec, a)) is False:
+                continue  # delivery failed: leave it unalerted so the next run sends it again
+            db.execute("UPDATE listings SET alerted=1 WHERE id=?", (rec["id"],))
+            alerts += 1
+    db.commit()
+    print(f"[{search['name']}] peer analysis: {len(rows)} ads checked, {alerts} alerts")
+    return alerts
