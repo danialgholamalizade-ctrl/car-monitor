@@ -17,6 +17,7 @@ Environment (optional): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID. Without them alert
 """
 import argparse
 import hashlib
+import html
 import json
 import os
 import random
@@ -142,7 +143,10 @@ def process(search, items, db, notify, now=None):
                 db.execute("INSERT INTO price_history VALUES (?,?,?)", (lid, it["price"], now))
                 if it["price"] < old * (1 - drop_pct):
                     drops += 1
-                    notify("DROP", search, it, {"old": old})
+                    info = db.execute("SELECT year, km, color, engine, body, chassis, flags FROM listings WHERE id=?",
+                                      (lid,)).fetchone()
+                    info = dict(zip(("year", "km", "color", "engine", "body", "chassis", "flags"), info or ()))
+                    notify("DROP", search, it, {"old": old, "info": info})
     db.commit()
     return {"new": new, "drops": drops, "first_run": first_run}
 
@@ -175,14 +179,31 @@ def send_text(text):
 
 
 def make_notifier():
+    A = analysis
+
     def notify(kind, search, item, extra):
-        lines = [f"🚗 {search['name']} [{kind}]", item["title"], f"قیمت: {fmt_toman(item['price'])}"]
-        if "old" in extra:
-            lines.append(f"قبلاً: {fmt_toman(extra['old'])}")
+        price, old, info = item["price"], extra.get("old"), extra.get("info") or {}
+        if old:
+            cut = old - price
+            head = f"🔻 <b>کاهش قیمت {A.fa(f'{cut / old * 100:.0f}')}٪</b>"
+        else:
+            head = f"🆕 <b>آگهی جدید ({A.esc(kind)})</b>"
+        L = [head, "", f"🚗 <b>{A.esc(item['title'])}</b>", f"💰 <b>{A.esc(A.fmt_short(price))} تومان</b>"]
+        if old:
+            L.append(f"      قبلاً: {A.esc(A.fmt_short(old))} تومان ({A.esc(A.fmt_short(old - price))} کمتر)")
         if extra.get("median"):
-            lines.append(f"میانه‌ی بازار این جستجو: {fmt_toman(int(extra['median']))}")
-        lines.append(item["link"])
-        send_text("\n".join(lines))
+            L.append(f"      میانه‌ی بازار این جستجو: {A.esc(A.fmt_short(int(extra['median'])))} تومان")
+        specs = [("سال", A.fa(info["year"]) if info.get("year") else None),
+                 ("کارکرد", A.fmt_km(info["km"]) + " کیلومتر" if info.get("km") is not None else None),
+                 ("رنگ", info.get("color")), ("موتور", info.get("engine")), ("بدنه", info.get("body")),
+                 ("شاسی", info.get("chassis"))]
+        specs = [f"{k}: {A.esc(v)}" for k, v in specs if v]
+        if specs:
+            L += ["", "🔧 <b>مشخصات</b>"] + specs
+        if info.get("flags"):
+            L += ["", f"⚠️ <b>ریسک:</b> {A.esc(info['flags'])}"]
+        L += ["", f'🔗 <a href="{html.escape(item["link"], quote=True)}">باز کردن آگهی در دیوار</a>']
+        send_text("\n".join(L))
 
     return notify
 
