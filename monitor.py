@@ -125,6 +125,9 @@ def process(search, items, db, notify, now=None):
                        "VALUES (?,?,?,?,?,?,?,?)",
                        (lid, name, it["title"], it["link"], it["price"], it["price"], now, now))
             db.execute("INSERT INTO price_history VALUES (?,?,?)", (lid, it["price"], now))
+            if it.get("year") or it.get("km") is not None:  # Bama cards already show year and mileage
+                db.execute("UPDATE listings SET year=?, km=? WHERE id=?",
+                           (analysis.parse_year(str(it["year"])) if it.get("year") else None, it.get("km"), lid))
             new += 1
             if first_run and not alert_first:
                 continue
@@ -138,6 +141,9 @@ def process(search, items, db, notify, now=None):
         else:
             old = row[0]
             db.execute("UPDATE listings SET last_seen=? WHERE id=?", (now, lid))
+            if it.get("year") or it.get("km") is not None:  # fill in what an earlier run could not read
+                db.execute("UPDATE listings SET year=COALESCE(year, ?), km=COALESCE(km, ?) WHERE id=?",
+                           (analysis.parse_year(str(it["year"])) if it.get("year") else None, it.get("km"), lid))
             if old and it["price"] != old:
                 db.execute("UPDATE listings SET last_price=? WHERE id=?", (it["price"], lid))
                 db.execute("INSERT INTO price_history VALUES (?,?,?)", (lid, it["price"], now))

@@ -379,7 +379,8 @@ def fetch_details(links, description_selector="", delay_range=(8, 20)):
             try:
                 page.goto(link, wait_until="domcontentloaded", timeout=60000)
                 try:  # the page fills in after loading; wait until the spec block is really there
-                    page.wait_for_function(f"document.body && document.body.innerText.includes('{READY_TEXT}')",
+                    page.wait_for_function(f"document.body && (document.body.innerText.includes('{READY_TEXT}') "
+                                           f"|| document.body.innerText.includes('صفر کیلومتر'))",
                                            timeout=READY_TIMEOUT_MS)
                 except Exception:
                     pass  # not found in time: read what is there; run() will retry incomplete pages later
@@ -467,7 +468,7 @@ def format_alert(search, title, link, price, rec, a):
 def run(db, search, now, an, send, fetcher=fetch_details):
     """Open details for new ads, then alert on those clearly cheaper than their peers."""
     pending = db.execute(
-        "SELECT id, link, title, COALESCE(detail_tries, 0) FROM listings "
+        "SELECT id, link, title, COALESCE(detail_tries, 0), year, km FROM listings "
         "WHERE search=? AND last_seen=? AND details_at IS NULL AND COALESCE(detail_tries, 0) < ? "
         "ORDER BY first_seen DESC LIMIT ?",
         (search["name"], now, MAX_DETAIL_TRIES, an["max_details_per_run"])).fetchall()
@@ -475,8 +476,11 @@ def run(db, search, now, an, send, fetcher=fetch_details):
         details = fetcher([r[1] for r in pending], search.get("description_selector", ""),
                           search.get("detail_delay", an["detail_delay"]))
         incomplete = complete = 0
-        for lid, link, title, tries in pending:
+        for lid, link, title, tries, card_year, card_km in pending:
             rec = parse_detail(title, details[link]) if link in details else None
+            if rec is not None:  # the result card (Bama) already gave year/mileage: use it when the page did not
+                rec["year"] = rec["year"] if rec["year"] is not None else card_year
+                rec["km"] = rec["km"] if rec["km"] is not None else card_km
             if rec is None or rec["year"] is None or rec["km"] is None:
                 # page failed or came back without year/mileage: count the attempt, retry on a later run
                 incomplete += 1
