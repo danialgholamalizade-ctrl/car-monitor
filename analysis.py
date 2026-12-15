@@ -58,7 +58,7 @@ LABELS = {
     "brand": ["برند و مدل", "برند و تیپ", "برند"],
     "year": ["مدل (سال تولید)", "سال تولید"],
     "km": ["کارکرد"],
-    "color": ["رنگ"],
+    "color": ["رنگ", "رنگ بدنه"],
     "engine": ["وضعیت موتور", "موتور"],
     "body": ["وضعیت بدنه", "بدنه"],
     "chassis": ["وضعیت شاسی ها", "وضعیت شاسی"],
@@ -70,6 +70,8 @@ FLAG_WORDS = [
     "آسیب دیده", "اوراقی", "وکالتی", "بدون سند", "سند مشکل", "تعمیر موتور", "موتور تعمیر",
     "موتور عوض", "گیربکس تعمیر", "شاسی خورده",
 ]
+CLEAN_BODY_WORDS = ("سالم", "بی خط", "بدون رنگ", "بدون خط", "صفر")   # body/chassis values that are not a risk
+
 NEGATORS_BEFORE = ("بدون", "بی ", "عدم", "هیچ")
 NEGATORS_AFTER = ("ندارد", "نداره", "نشده", "نخورده", "نکرده", "نیست", "ندیده")
 _NOISE = re.compile(r"مدل|فروش|فوری|معاوضه|اتوماتیک|دنده|فول|سالم|تمیز|صفر|کارکرد|رنگ|بیمه")
@@ -200,7 +202,7 @@ def normalize_key(toks):
 
 
 DESC_STOP_PREFIXES = ("گزارش آگهی", "آگهی های مشابه", "یادداشت", "اطلاعات تماس", "خودرو سواری و وانت",
-                      "ثبت آگهی", "پشتیبانی", "ارزیابی قیمت", "بررسی و کارشناسی")
+                      "ثبت آگهی", "پشتیبانی", "ارزیابی قیمت", "بررسی و کارشناسی", "مشخصات فنی", "پیش از بازدید")
 
 
 def extract_description(text):
@@ -258,6 +260,10 @@ def coarse_key(model_key):
     return " ".join(toks[:n])
 
 
+def _site_of(link):
+    return "bama" if "bama.ir" in (link or "") else "divar"
+
+
 def get_peers(db, rec, an, now=None, coarse=False):
     return [p for p, _ in get_peer_rows(db, rec, an, now, coarse)]
 
@@ -272,20 +278,26 @@ def get_peer_rows(db, rec, an, now=None, coarse=False):
         fam = coarse_key(rec["model_key"])
         if not fam:
             return []
-        sql = ("SELECT last_price, year, km, body, chassis, flags FROM listings WHERE (model_key=? OR substr(model_key,1,?)=?) "
+        sql = ("SELECT last_price, year, km, body, chassis, flags, link FROM listings WHERE (model_key=? OR substr(model_key,1,?)=?) "
                "AND id!=? AND last_price IS NOT NULL")
         args = [fam, len(fam) + 1, fam + " ", rec["id"]]
     else:
-        sql = ("SELECT last_price, year, km, body, chassis, flags FROM listings "
+        sql = ("SELECT last_price, year, km, body, chassis, flags, link FROM listings "
                "WHERE model_key=? AND id!=? AND last_price IS NOT NULL")
         args = [rec["model_key"], rec["id"]]
     cutoff = peer_cutoff(now, an.get("peer_max_age_days"))
     if cutoff:
         sql += " AND last_seen>=?"
         args.append(cutoff)
-    for price, year, km, body, chassis, flags in db.execute(sql, args):
+    # the same car posted on two different sites (identical price, year and mileage) counts once
+    seen = {(rec.get("price"), rec["year"], rec["km"]): {_site_of(rec.get("link"))}}
+    for price, year, km, body, chassis, flags, link in db.execute(sql, args):
         if year is None or km is None:
             continue  # ads whose page could not be read are never used as peers
+        sites = seen.setdefault((price, year, km), set())
+        if sites and _site_of(link) not in sites:
+            continue
+        sites.add(_site_of(link))
         if an.get("skip_damaged") and is_damaged(body, chassis, flags):
             continue  # a crashed car's price says nothing about the price of a healthy one
         if abs(year - rec["year"]) > an["year_tolerance"]:
@@ -321,6 +333,36 @@ def evaluate(db, rec, an, now):
 
 
 # ---------- fetching ad pages ----------
+def read_product_ld(page):
+    """schema.org Product block of the ad page (Bama publishes year, mileage, colour and price there); {} if absent."""
+    import json
+    try:
+        blocks = page.eval_on_selector_all("script[type='application/ld+json']", "els => els.map(e => e.textContent)")
+    except Exception:
+        return {}
+    for b in blocks:
+        try:
+            d = json.loads(b)
+        except Exception:
+            continue
+        if isinstance(d, dict) and "Product" in (d.get("@type") if isinstance(d.get("@type"), list) else [d.get("@type")]):
+            return d
+    return {}
+
+
+LEAF_LINES_JS = """() => {
+  const out = [], w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = w.nextNode())) {
+    const tag = n.parentElement ? n.parentElement.tagName : "";
+    if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") continue;
+    const t = n.textContent.trim();
+    if (t) out.push(t);
+  }
+  return out;
+}"""
+
+
 def fetch_details(links, description_selector="", delay_range=(8, 20)):
     from playwright.sync_api import sync_playwright
 
@@ -346,7 +388,10 @@ def fetch_details(links, description_selector="", delay_range=(8, 20)):
                 if description_selector:
                     el = page.query_selector(description_selector)
                     desc = el.inner_text().strip() if el else ""
-                out[link] = {"text": page.inner_text("body"), "description": desc}
+                ld = read_product_ld(page)
+                out[link] = {"text": page.inner_text("body"), "description": desc, "ld": ld,
+                             # one line per text node: independent of CSS layout (used for Bama pages)
+                             "lines": page.evaluate(LEAF_LINES_JS) if ld else []}
             except Exception as e:
                 print(f"[detail] failed {link}: {e}", file=sys.stderr)
         browser.close()
@@ -355,21 +400,36 @@ def fetch_details(links, description_selector="", delay_range=(8, 20)):
 
 def parse_detail(title, detail):
     """Turn raw ad-page text into the structured record stored in the database."""
-    text = detail["text"]
+    text = "\n".join(detail["lines"]) if detail.get("ld") and detail.get("lines") else detail["text"]
     f = extract_fields(text)
     desc = detail.get("description") or extract_description(text) or guess_description(text)
     structured = []
     for key, label in (("engine", "موتور"), ("body", "بدنه"), ("chassis", "شاسی")):
         v = f.get(key)
-        if v and "سالم" not in v:
+        if v and not any(w in norm(v) for w in CLEAN_BODY_WORDS):
             structured.append(f"{label}: {v}")
     flags = structured + find_flags(desc)
+    ld = detail.get("ld") or {}
+    year = parse_year(f.get("year"))
+    if year is None and ld.get("productionDate"):
+        year = parse_year(str(ld["productionDate"]))
+    km = parse_km(f.get("km"))
+    if km is None:
+        v = ((ld.get("mileageFromOdometer") or {}).get("value"))
+        km = int(v) if isinstance(v, (int, float)) else parse_km(str(v)) if v else None
+    if km is None:
+        m = re.search(r"کارکرد\s*([\d٬٫,،.]+|صفر)\s*(?:کیلومتر)?", norm(text))
+        km = parse_km(m.group(1)) if m else None
     return {
-        "model_key": make_model_key(f.get("brand"), title), "year": parse_year(f.get("year")),
-        "km": parse_km(f.get("km")), "color": f.get("color"), "engine": f.get("engine"),
+        "model_key": make_model_key(f.get("brand"), title), "year": year,
+        "km": km, "color": f.get("color") or ld.get("color"), "engine": f.get("engine"),
         "body": f.get("body"), "chassis": f.get("chassis"), "flags": " | ".join(flags),
         "description": desc, "fields_found": len(f),
     }
+
+
+def site_name(link):
+    return "باما" if "bama.ir" in (link or "") else "دیوار"
 
 
 # ---------- run ----------
@@ -400,7 +460,7 @@ def format_alert(search, title, link, price, rec, a):
     if rec["description"]:
         d = rec["description"].strip()
         L += ["", "📝 " + esc(d[:300] + ("…" if len(d) > 300 else ""))]
-    L += ["", f'🔗 <a href="{html.escape(link, quote=True)}">باز کردن آگهی در دیوار</a>']
+    L += ["", f'🔗 <a href="{html.escape(link, quote=True)}">باز کردن آگهی در {site_name(link)}</a>']
     return "\n".join(L)
 
 
@@ -412,7 +472,8 @@ def run(db, search, now, an, send, fetcher=fetch_details):
         "ORDER BY first_seen DESC LIMIT ?",
         (search["name"], now, MAX_DETAIL_TRIES, an["max_details_per_run"])).fetchall()
     if pending:
-        details = fetcher([r[1] for r in pending], search.get("description_selector", ""), an["detail_delay"])
+        details = fetcher([r[1] for r in pending], search.get("description_selector", ""),
+                          search.get("detail_delay", an["detail_delay"]))
         incomplete = complete = 0
         for lid, link, title, tries in pending:
             rec = parse_detail(title, details[link]) if link in details else None

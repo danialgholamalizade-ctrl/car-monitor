@@ -19,6 +19,22 @@
       "drop_pct": 3,
       "deal_pct": 0,
       "alert_on_first_run": false
+    },
+    {
+      "name": "Bama Shiraz cars",
+      "enabled": true,
+      "source": "bama",
+      "url": "https://bama.ir/car/all/fars-shiraz?year=1370-1991,1406-2027",
+      "scrolls": 8,
+      "min_price": 1500000000,
+      "max_price_cap": 30000000000,
+      "detail_delay": [
+        4,
+        9
+      ],
+      "drop_pct": 3,
+      "deal_pct": 0,
+      "alert_on_first_run": false
     }
   ],
   "analysis": {

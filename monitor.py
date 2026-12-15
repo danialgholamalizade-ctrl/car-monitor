@@ -202,14 +202,98 @@ def make_notifier():
             L += ["", "🔧 <b>مشخصات</b>"] + specs
         if info.get("flags"):
             L += ["", f"⚠️ <b>ریسک:</b> {A.esc(info['flags'])}"]
-        L += ["", f'🔗 <a href="{html.escape(item["link"], quote=True)}">باز کردن آگهی در دیوار</a>']
+        L += ["", f'🔗 <a href="{html.escape(item["link"], quote=True)}">باز کردن آگهی در {A.site_name(item["link"])}</a>']
         send_text("\n".join(L))
 
     return notify
 
 
 # ---------- fetching ----------
+YEAR_LINE = re.compile(r"^(13\d{2}|14\d{2}|19\d{2}|20\d{2})$")
+
+
+BAMA_CARDS_JS = """els => els.map(e => {
+  const a = e.querySelector("a[href*='/car/detail-']");
+  if (!a) return null;
+  const out = [], w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = w.nextNode())) { const t = n.textContent.trim(); if (t) out.push(t); }
+  return {href: a.href, text: out.join("\\n")};
+})"""
+
+
+def parse_bama_card(href, text):
+    """One Bama result card (link + visible text) -> {"title", "price", "link", ...} or None.
+    Card lines look like: [photo count], 'برند، مدل', trim..., year, '.', 'کارکرد 81,000 کیلومتر', time, place, price, 'تومان'."""
+    lines = [ln.strip().translate(DIGITS) for ln in (text or "").splitlines() if ln.strip()]
+    if lines and re.fullmatch(r"\d{1,2}", lines[0]):
+        lines = lines[1:]  # photo counter
+    if not lines:
+        return None
+    model = re.sub(r"\s+", " ", lines[0].replace("،", " ")).strip()
+    trim, year = [], None
+    for ln in lines[1:]:
+        if YEAR_LINE.match(ln):
+            year = int(ln)
+            break
+        if ln.startswith("کارکرد") or ln == ".":
+            break
+        trim.append(ln)
+    if year is None:
+        m = re.search(r"-(13\d{2}|14\d{2}|19\d{2}|20\d{2})$", href.split("?")[0])
+        year = int(m.group(1)) if m else None
+    km = None
+    m = re.search(r"کارکرد\s*([\d,٬]+)\s*کیلومتر", "\n".join(lines))
+    if m:
+        km = int(re.sub(r"\D", "", m.group(1)))
+    elif any("صفر کیلومتر" in ln or (ln.startswith("کارکرد") and "صفر" in ln) for ln in lines):
+        km = 0
+    m = re.search(r"([\d,٬]{7,})\s*تومان", "\n".join(lines))
+    price = int(re.sub(r"\D", "", m.group(1))) if m else None
+    title = " ".join(x for x in [model, " ".join(trim), str(year) if year else ""] if x)
+    return {"title": title, "price": price, "link": href, "year": year, "km": km}
+
+
+def fetch_listings_bama(search):
+    """Bama's result list is virtualised (only ~8 cards exist in the page at once), so cards are collected
+    after every scroll step instead of once at the end."""
+    from playwright.sync_api import sync_playwright
+
+    sel = "article a[href*='/car/detail-']"
+    found = {}
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(channel="chrome")
+        except Exception:
+            browser = p.chromium.launch()
+        page = browser.new_context(locale="fa-IR").new_page()
+        page.goto(search["url"], wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.wait_for_selector(sel, timeout=search.get("wait_timeout", 45000))
+        except Exception:
+            try:
+                page.screenshot(path=str(BASE / "debug.png"), full_page=False)
+                (BASE / "debug.html").write_text(page.content(), encoding="utf-8")
+                print(f"[debug] Bama cards not found. page title: {page.title()!r}, url: {page.url}", file=sys.stderr)
+            finally:
+                browser.close()
+            raise
+        for _ in range(search.get("scrolls", 8)):
+            cards = page.eval_on_selector_all("article", BAMA_CARDS_JS)
+            for c in cards:
+                if c and c["href"] not in found:
+                    item = parse_bama_card(c["href"], c["text"])
+                    if item:
+                        found[c["href"]] = item
+            page.mouse.wheel(0, 1500)
+            page.wait_for_timeout(1500)
+        browser.close()
+    return list(found.values())
+
+
 def fetch_listings(search):
+    if search.get("source") == "bama":
+        return fetch_listings_bama(search)
     from playwright.sync_api import sync_playwright
 
     sel = search["selectors"]
