@@ -1,0 +1,54 @@
+name: Test Bama access
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Playwright
+        run: |
+          pip install playwright requests
+          playwright install --with-deps chromium
+      - name: Test Bama
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python - <<'PY'
+          import requests, re
+          url = "https://bama.ir/car/all/fars-shiraz?year=1370-1991,1406-2027"
+          try:
+              r = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+              print("requests status:", r.status_code, "len:", len(r.text))
+          except Exception as e:
+              print("requests failed:", e)
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b = p.chromium.launch()
+              pg = b.new_page(locale="fa-IR")
+              resp = pg.goto(url, wait_until="domcontentloaded", timeout=60000)
+              print("browser status:", resp.status if resp else None)
+              pg.wait_for_timeout(6000)
+              print("title:", pg.title())
+              seen = set()
+              for i in range(8):
+                  for h in pg.eval_on_selector_all("article a[href*='/car/detail-']", "els => els.map(e => e.href)"):
+                      seen.add(h)
+                  pg.mouse.wheel(0, 1500)
+                  pg.wait_for_timeout(1500)
+              print("unique ads seen after 8 scrolls:", len(seen))
+              for h in list(seen)[:3]:
+                  print(h)
+              if seen:
+                  d = list(seen)[0]
+                  pg.goto(d, wait_until="domcontentloaded", timeout=60000)
+                  pg.wait_for_timeout(3000)
+                  print("detail title:", pg.title())
+                  print("has ld+json:", pg.locator("script[type='application/ld+json']").count())
+              b.close()
+          PY
