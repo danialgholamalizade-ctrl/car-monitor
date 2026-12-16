@@ -31,6 +31,8 @@ DEFAULTS = {
     "use_coarse": False,            # True = when an exact model has too few peers, compare with the model family (less reliable)
     "coarse_min_peers": 8,          # ...but demand more peers, because trims/versions differ in price
     "coarse_discount_pct": 10,      # ...and a bigger discount before alerting
+    "body_adjust": True,            # compare with peers of the same body condition; see evaluate()
+    "body_factor_min_samples": 5,   # ads of a body class needed to learn its price effect for one model
     "skip_damaged": True,           # crashed/hit/scrap cars are cheap for a reason: never alert on them or use them as peers
 }
 
@@ -70,7 +72,52 @@ FLAG_WORDS = [
     "آسیب دیده", "اوراقی", "وکالتی", "بدون سند", "سند مشکل", "تعمیر موتور", "موتور تعمیر",
     "موتور عوض", "گیربکس تعمیر", "شاسی خورده",
 ]
-CLEAN_BODY_WORDS = ("سالم", "بی خط", "بدون رنگ", "بدون خط", "صفر")   # body/chassis values that are not a risk
+def is_clean_value(v):
+    """Body/chassis value that is not a risk. Matched from the START of the value, so that
+    'صافکاری بدون رنگ' (repaired) is NOT mistaken for 'بدون رنگ' (original paint)."""
+    t = norm(v or "")
+    return t.startswith(("سالم", "بی خط", "بدون خط", "صفر")) or t == "بدون رنگ"
+
+
+# Typical price of a car with this body condition relative to a clean one (measured on ~1,500 Divar ads, Dec 2026;
+# the last two rows rest on very few ads). First matching prefix wins; matched on normalized text.
+BODY_FACTORS = [
+    ("خط و خش جز", 1.00),          # minor scratches: no measurable price effect
+    ("یک لکه رنگ", 0.97), ("دو لکه رنگ", 0.97), ("چند لکه رنگ", 0.95),
+    ("رنگ شدگی در 1", 0.95), ("رنگ شدگی در 2", 0.91), ("رنگ شدگی در 3", 0.90),
+    ("صافکاری", 0.93),
+    ("دور رنگ", 0.85), ("دوررنگ", 0.85), ("تمام رنگ", 0.85),
+]
+DEFAULT_BODY_FACTOR = 0.93        # any other non-clean value
+
+
+def body_factor(body):
+    """1.0 for clean/unknown bodies, below 1.0 for bodies that are normally cheaper."""
+    if not body or is_clean_value(body):
+        return 1.0
+    t = norm(body)
+    for prefix, f in BODY_FACTORS:
+        if t.startswith(prefix):
+            return f
+    return DEFAULT_BODY_FACTOR
+
+
+def body_group(body):
+    """Body condition class used to find like-for-like peers: 'clean' (also unknown and minor scratches), or the
+    condition itself ('رنگ شدگی در 2 ناحیه', 'صافکاری', 'دوررنگ', ...)."""
+    if not body or is_clean_value(body):
+        return "clean"
+    t = norm(body)
+    if t.startswith("خط و خش جز"):
+        return "clean"
+    if t.startswith("صافکاری"):
+        return "صافکاری"
+    if t in ("دور رنگ", "دوررنگ"):
+        return "دوررنگ"
+    if "لکه رنگ" in t:
+        return "لکه رنگ"
+    return t
+
 
 NEGATORS_BEFORE = ("بدون", "بی ", "عدم", "هیچ")
 NEGATORS_AFTER = ("ندارد", "نداره", "نشده", "نخورده", "نکرده", "نیست", "ندیده")
@@ -264,13 +311,14 @@ def _site_of(link):
     return "bama" if "bama.ir" in (link or "") else "divar"
 
 
-def get_peers(db, rec, an, now=None, coarse=False):
-    return [p for p, _ in get_peer_rows(db, rec, an, now, coarse)]
+def get_peers(db, rec, an, now=None, coarse=False, group=None):
+    return [p for p, _ in get_peer_rows(db, rec, an, now, coarse, group)]
 
 
-def get_peer_rows(db, rec, an, now=None, coarse=False):
+def get_peer_rows(db, rec, an, now=None, coarse=False, group=None):
     """Prices of comparable ads (same model, similar year and mileage) seen within the last peer_max_age_days.
-    coarse=True widens 'same model' to 'same model family' (any trim/version)."""
+    coarse=True widens 'same model' to 'same model family' (any trim/version).
+    group: only ads of this body_group (None = any body condition)."""
     if rec["year"] is None or rec["km"] is None:
         return []  # without year and mileage there is nothing reliable to compare against
     peers = []
@@ -300,6 +348,8 @@ def get_peer_rows(db, rec, an, now=None, coarse=False):
         sites.add(_site_of(link))
         if an.get("skip_damaged") and is_damaged(body, chassis, flags):
             continue  # a crashed car's price says nothing about the price of a healthy one
+        if group is not None and body_group(body) != group:
+            continue  # like-for-like: same body condition only
         if abs(year - rec["year"]) > an["year_tolerance"]:
             continue
         if abs(km - rec["km"]) > max(an["km_tolerance_min"], an["km_tolerance_pct"] / 100 * rec["km"]):
@@ -315,14 +365,55 @@ def assess(price, peers, min_peers):
     return {"median": med, "discount": (med - price) / med, "n": len(peers), "min": min(peers), "max": max(peers)}
 
 
+def learn_body_factor(db, rec, an, now, grp):
+    """How much cheaper ads of body class `grp` are than clean ones, for THIS model: the median of
+    price / (median price of its clean peers) over the model's ads of that class. Needs body_factor_min_samples
+    such ads (each with >= 3 clean peers); otherwise falls back to the fixed table. Returns (factor, samples, source)."""
+    cutoff = peer_cutoff(now, 3 * (an.get("peer_max_age_days") or 10))
+    sql = "SELECT id, last_price, year, km, body, chassis, flags FROM listings WHERE model_key=? AND last_price IS NOT NULL"
+    args = [rec["model_key"]]
+    if cutoff:
+        sql += " AND last_seen>=?"
+        args.append(cutoff)
+    ads = [r for r in db.execute(sql, args) if r[2] is not None and r[3] is not None
+           and not (an.get("skip_damaged") and is_damaged(r[4], r[5], r[6]))]
+    clean = [r for r in ads if body_group(r[4]) == "clean"]
+    ratios = []
+    for r in ads:
+        if body_group(r[4]) != grp or r[0] == rec["id"]:
+            continue
+        peers = [c[1] for c in clean if abs(c[2] - r[2]) <= an["year_tolerance"]
+                 and abs(c[3] - r[3]) <= max(an["km_tolerance_min"], an["km_tolerance_pct"] / 100 * r[3])]
+        if len(peers) >= 3:
+            ratios.append(r[1] / statistics.median(peers))
+    if len(ratios) >= an.get("body_factor_min_samples", 5):
+        return statistics.median(ratios), len(ratios), "model"
+    return body_factor(rec.get("body")), 0, "table"
+
+
 def evaluate(db, rec, an, now):
     """Peer comparison for one ad: exact model first, then (optionally) the model family.
+    With body_adjust the ad is compared with peers of the SAME body condition; if there are too few of those,
+    with clean-body peers scaled by how much cheaper this body condition is (learned for the model, else a table).
     Returns (assessment or None, discount percent needed for an alert)."""
     need = an["alert_discount_pct"]
-    rows = get_peer_rows(db, rec, an, now)
+    adjust = an.get("body_adjust")
+    grp = body_group(rec.get("body")) if adjust else None
+    rows = get_peer_rows(db, rec, an, now, group=grp)
     a = assess(rec["price"], [p for p, _ in rows], an["min_peers"])
+    if a is None and adjust and grp != "clean":
+        rows = get_peer_rows(db, rec, an, now, group="clean")
+        a = assess(rec["price"], [p for p, _ in rows], an["min_peers"])
+        if a:
+            f, n_samples, source = learn_body_factor(db, rec, an, now, grp)
+            if f < 1.0:
+                a["clean_median"], a["body_factor"], a["factor_source"] = a["median"], f, source
+                a["median"] = a["median"] * f
+                a["discount"] = (a["median"] - rec["price"]) / a["median"]
+    elif a is not None and adjust and grp != "clean":
+        a["same_body"] = rec.get("body")
     if a is None and an.get("use_coarse"):
-        rows = get_peer_rows(db, rec, an, now, coarse=True)
+        rows = get_peer_rows(db, rec, an, now, coarse=True, group=grp)
         a = assess(rec["price"], [p for p, _ in rows], an["coarse_min_peers"])
         if a:
             a["coarse"] = True
@@ -407,7 +498,7 @@ def parse_detail(title, detail):
     structured = []
     for key, label in (("engine", "موتور"), ("body", "بدنه"), ("chassis", "شاسی")):
         v = f.get(key)
-        if v and not any(w in norm(v) for w in CLEAN_BODY_WORDS):
+        if v and not is_clean_value(v):
             structured.append(f"{label}: {v}")
     flags = structured + find_flags(desc)
     ld = detail.get("ld") or {}
@@ -440,10 +531,18 @@ def format_alert(search, title, link, price, rec, a):
     L = [f"🟢 <b>{pct}٪ ارزان‌تر از همرده‌ها</b>"]
     if a.get("coarse"):
         L.append("ℹ️ <i>مقایسه با کل خانواده‌ی این مدل؛ تیپ‌ها ممکنه فرق کنن</i>")
+    if a.get("same_body"):
+        L.append(f"ℹ️ <i>مقایسه با ماشین‌های هم‌بدنه ({esc(a['same_body'])})</i>")
     L += ["", f"🚗 <b>{esc(title)}</b>",
-          f"💰 <b>{esc(fmt_short(price))} تومان</b>",
-          f"      همرده‌ها: {esc(fmt_short(a['median']))} تومان",
-          "", "━━━━━━━━━━━━"]
+          f"💰 <b>{esc(fmt_short(price))} تومان</b>"]
+    if a.get("body_factor"):
+        pct_less = fa(f"{(1 - a['body_factor']) * 100:.0f}")
+        src = "از آگهی‌های همین مدل" if a.get("factor_source") == "model" else "از جدول کلی"
+        L += [f"      همرده‌های سالم: {esc(fmt_short(a['clean_median']))} تومان",
+              f"      با تعدیل بدنه ({esc(rec['body'])}، {pct_less}٪ کمتر، {src}): {esc(fmt_short(a['median']))} تومان"]
+    else:
+        L.append(f"      همرده‌ها: {esc(fmt_short(a['median']))} تومان")
+    L += ["", "━━━━━━━━━━━━"]
     days = f" در {fa(a['days'])} روز اخیر" if a.get("days") else ""
     L.append(f"📊 <b>همرده‌ها</b> · {fa(a['n'])} آگهی{days}")
     L.append(f"قیمت: {esc(fmt_short(a['min']))} تا {esc(fmt_short(a['max']))}")
