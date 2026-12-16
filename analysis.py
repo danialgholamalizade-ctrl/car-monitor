@@ -33,6 +33,9 @@ DEFAULTS = {
     "coarse_discount_pct": 10,      # ...and a bigger discount before alerting
     "body_adjust": True,            # compare with peers of the same body condition; see evaluate()
     "body_factor_min_samples": 5,   # ads of a body class needed to learn its price effect for one model
+    "max_discount_pct": 25,         # a discount this big is almost always a hidden problem or a pre-sale/holding ad: no alert
+    "skip_holding": True,           # pre-sale / holding / delivery-later ads are not real used-car offers
+    "desc_priority": True,          # the seller's description overrides the spec form when they disagree
     "skip_damaged": True,           # crashed/hit/scrap cars are cheap for a reason: never alert on them or use them as peers
 }
 
@@ -233,6 +236,91 @@ def find_flags(text):
     return found
 
 
+
+# ---------- reading the seller's description ----------
+HOLDING_RE = re.compile(r"هلدینگ|پیش ?فروش|نوبت تحویل|مدت تحویل|تحویل (?:ظرف|بعد از|پس از)\s*\S*\s*(?:روز|هفته|ماه)"
+                        r"|تحویل\s*\d+\s*(?:روز|هفته|ماه)|تحویل در (?:آینده|ماه)")
+# 'حواله' / 'ثبت نام' only count in the title or the first words of the text: "I'm selling because of my حواله" is a normal used car
+HOLDING_HEAD_RE = re.compile(r"حواله|ثبت ?نام|هلدینگ|پیش ?فروش")
+PANELS = ("درب", "کاپوت", "گلگیر", "کلگیر", "سقف", "صندوق", "سپر", "ستون", "رکاب")
+_CLAUSE_SPLIT = re.compile(r"[\n.،؛;!؟?|•\-–—]+|\s{2,}")
+_NEG_CLAUSE = re.compile(r"بدون|\bنه\b|بی ?(?:رنگ|صافکاری)|ندار[دهن]|نداشته|نشده|نخورده|نکرده|نیست|فابریک|اصل|کارخانه")
+_PAINT_ALL = re.compile(r"دور ?رنگ|تمام ?رنگ|کامل ?رنگ|رنگ ?کامل|فول ?رنگ")
+_PAINT_POS = re.compile(r"(?<!کم)رنگ ?(?:شده|شدگی|دار|خورده)|(?:\d+|دو|سه|چهار|پنج|شش)\s*تی?[کی]ه\s*رنگ|لکه ?رنگ|پلیسه|رنگ ?(?:\S+\s+){0,3}(?:تعویض|عوض)")
+_PANEL = "(?:" + "|".join(PANELS) + ")"
+_PANEL_NEAR_PAINT = re.compile(_PANEL + r"\S*(?:\s+\S+){0,4}?\s+(?<!کم)رنگ(?!\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه))"
+                                 r"|(?<!کم)رنگ(?!\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه))"
+                                 r"(?:\s+\S+){0,4}?\s+" + _PANEL)
+_COLOR_AFTER = re.compile(r"رنگ\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه)")
+_BODYWORK = re.compile(r"صافکاری|ضربه ?خور|ترمیم")
+_CLEAN_CLAIM = re.compile(r"(?:بدون|بی) ?(?:هیچ ?)?(?:رنگ|صافکاری)|رنگ ?ندار[دهن]|هیچ ?(?:رنگ|صافکاری)ی? ?ندار|رنگ ?نشده")
+
+
+def read_description(desc, title=""):
+    """What the seller says about paint and bodywork, clause by clause (negations are understood: 'بدون رنگ',
+    'رنگ ندارد', 'فابریک' make a clause clean). Returns
+      {'holding': bool, 'paint': None | 'all' | n_zones, 'bodywork': bool, 'clean_claim': bool, 'evidence': [clauses]}"""
+    t = norm(desc or "")
+    head = norm(title or "") + " " + t[:100]
+    head_hit = any(not re.search(r"(?:بخاطر|به ?خاطر|بدلیل|به ?دلیل|وجه|برنده شده)\s*\S*\s*$", head[max(0, m.start() - 22):m.start()])
+                   for m in HOLDING_HEAD_RE.finditer(head))
+    out = {"holding": bool(HOLDING_RE.search(t) or head_hit), "paint": None, "bodywork": False, "clean_claim": False, "evidence": []}
+    zones = set()
+    for cl in _CLAUSE_SPLIT.split(t):
+        cl = cl.strip()
+        if not cl:
+            continue
+        if _CLEAN_CLAIM.search(cl):
+            out["clean_claim"] = True
+        if _NEG_CLAUSE.search(cl):
+            continue
+        if _PAINT_ALL.search(cl):
+            out["paint"] = "all"; out["evidence"].append(cl[:60]); continue
+        if _BODYWORK.search(cl):
+            out["bodywork"] = True; out["evidence"].append(cl[:60])
+        if "رنگ" not in cl:
+            continue
+        near = _PANEL_NEAR_PAINT.search(cl)
+        pos = _PAINT_POS.search(cl)
+        if near or (pos and not _COLOR_AFTER.search(cl[pos.start():pos.end() + 12])):
+            hits = {p for p in PANELS if p in cl}
+            zones |= hits or {cl[:20]}
+            out["evidence"].append(cl[:60])
+    if out["paint"] != "all" and zones:
+        out["paint"] = len(zones)
+    return out
+
+
+def body_from_description(spec_body, desc_info):
+    """Body condition after the seller's own words are taken into account (description wins over the spec form).
+    Returns (body_value, note) - note is None when nothing changed."""
+    if desc_info["paint"] == "all":
+        want = "دوررنگ"
+    elif desc_info["paint"]:
+        n = min(desc_info["paint"], 3)
+        want = f"رنگ شدگی در {n} ناحیه"
+    elif desc_info["bodywork"]:
+        want = "صافکاری"
+    else:
+        want = None
+    if want:
+        if is_clean_value(spec_body) or not spec_body or body_group(spec_body) == "clean":
+            return want, f"توضیحات آگهی: {want}"
+        return spec_body, None            # both say there is paint work: keep the form's own value
+    if desc_info["clean_claim"] and spec_body and (body_group(spec_body) == "لکه رنگ"
+                                                   or norm(spec_body).startswith("رنگ شدگی")):
+        return "سالم و بی خط و خش", "توضیحات آگهی: بدون رنگ/صافکاری"
+    return spec_body, None
+
+
+def fix_km(km, year, solar_now=None):
+    """Sellers often type thousands: '42' for 42,000 km. Below 1000 km on a car that is not (almost) new is read as thousands."""
+    if km is None or year is None:
+        return km
+    solar_now = solar_now or (datetime.now().year - 621)
+    return km * 1000 if 0 < km < 1000 and year <= solar_now - 2 else km
+
+
 def make_model_key(brand_field, title):
     s = norm(brand_field or title or "").lower()
     s = re.sub(r"(?<!\d)(13\d{2}|14\d{2}|19\d{2}|20\d{2})(?!\d)", " ", s)
@@ -285,6 +373,10 @@ def ensure_schema(db):
             if new != key:
                 db.execute("UPDATE listings SET model_key=? WHERE model_key=?", (new, key))
         db.execute("PRAGMA user_version=1")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 2:   # one-time: '42' typed for 42,000 km
+        db.execute("UPDATE listings SET km=km*1000 WHERE km>0 AND km<1000 AND year IS NOT NULL AND year<=?",
+                   (datetime.now().year - 621 - 2,))
+        db.execute("PRAGMA user_version=2")
     db.commit()
 
 
@@ -316,6 +408,10 @@ def get_peers(db, rec, an, now=None, coarse=False, group=None):
 
 
 def get_peer_rows(db, rec, an, now=None, coarse=False, group=None):
+    return [(r[0], r[1]) for r in get_peer_rows_full(db, rec, an, now, coarse, group)]
+
+
+def get_peer_rows_full(db, rec, an, now=None, coarse=False, group=None):
     """Prices of comparable ads (same model, similar year and mileage) seen within the last peer_max_age_days.
     coarse=True widens 'same model' to 'same model family' (any trim/version).
     group: only ads of this body_group (None = any body condition)."""
@@ -348,13 +444,15 @@ def get_peer_rows(db, rec, an, now=None, coarse=False, group=None):
         sites.add(_site_of(link))
         if an.get("skip_damaged") and is_damaged(body, chassis, flags):
             continue  # a crashed car's price says nothing about the price of a healthy one
+        if HOLDING_FLAG in (flags or ""):
+            continue  # pre-sale / holding prices are not used-car prices
         if group is not None and body_group(body) != group:
             continue  # like-for-like: same body condition only
         if abs(year - rec["year"]) > an["year_tolerance"]:
             continue
         if abs(km - rec["km"]) > max(an["km_tolerance_min"], an["km_tolerance_pct"] / 100 * rec["km"]):
             continue
-        peers.append((price, km))
+        peers.append((price, km, year, link))
     return peers
 
 
@@ -399,11 +497,11 @@ def evaluate(db, rec, an, now):
     need = an["alert_discount_pct"]
     adjust = an.get("body_adjust")
     grp = body_group(rec.get("body")) if adjust else None
-    rows = get_peer_rows(db, rec, an, now, group=grp)
-    a = assess(rec["price"], [p for p, _ in rows], an["min_peers"])
+    rows = get_peer_rows_full(db, rec, an, now, group=grp)
+    a = assess(rec["price"], [r[0] for r in rows], an["min_peers"])
     if a is None and adjust and grp != "clean":
-        rows = get_peer_rows(db, rec, an, now, group="clean")
-        a = assess(rec["price"], [p for p, _ in rows], an["min_peers"])
+        rows = get_peer_rows_full(db, rec, an, now, group="clean")
+        a = assess(rec["price"], [r[0] for r in rows], an["min_peers"])
         if a:
             f, n_samples, source = learn_body_factor(db, rec, an, now, grp)
             if f < 1.0:
@@ -413,13 +511,15 @@ def evaluate(db, rec, an, now):
     elif a is not None and adjust and grp != "clean":
         a["same_body"] = rec.get("body")
     if a is None and an.get("use_coarse"):
-        rows = get_peer_rows(db, rec, an, now, coarse=True, group=grp)
-        a = assess(rec["price"], [p for p, _ in rows], an["coarse_min_peers"])
+        rows = get_peer_rows_full(db, rec, an, now, coarse=True, group=grp)
+        a = assess(rec["price"], [r[0] for r in rows], an["coarse_min_peers"])
         if a:
             a["coarse"] = True
             need = max(need, an["coarse_discount_pct"])
     if a:
-        a["km_median"] = statistics.median([k for _, k in rows])
+        a["km_median"] = statistics.median([r[1] for r in rows])
+        near = sorted(rows, key=lambda r: (abs(r[2] - rec["year"]), abs(r[1] - rec["km"])))
+        a["nearest"] = near[:an.get("show_peers", 3)]
     return a, need
 
 
@@ -490,7 +590,10 @@ def fetch_details(links, description_selector="", delay_range=(8, 20)):
     return out
 
 
-def parse_detail(title, detail):
+HOLDING_FLAG = "هلدینگ/پیش‌فروش"
+
+
+def parse_detail(title, detail, desc_priority=True):
     """Turn raw ad-page text into the structured record stored in the database."""
     text = "\n".join(detail["lines"]) if detail.get("ld") and detail.get("lines") else detail["text"]
     f = extract_fields(text)
@@ -501,6 +604,15 @@ def parse_detail(title, detail):
         if v and not is_clean_value(v):
             structured.append(f"{label}: {v}")
     flags = structured + find_flags(desc)
+    body = f.get("body")
+    if desc_priority:   # the seller's own words win over the spec form (and 'رنگ ندارد' etc. are understood)
+        info = read_description(desc, title)
+        body, note = body_from_description(body, info)
+        if note:
+            flags = [x for x in flags if not x.startswith("بدنه: ")] if body == "سالم و بی خط و خش" else flags
+            flags.append(f"{note} ({'؛ '.join(info['evidence'][:2])})" if info["evidence"] else note)
+        if info["holding"]:
+            flags.append(HOLDING_FLAG)
     ld = detail.get("ld") or {}
     year = parse_year(f.get("year"))
     if year is None and ld.get("productionDate"):
@@ -514,8 +626,8 @@ def parse_detail(title, detail):
         km = parse_km(m.group(1)) if m else None
     return {
         "model_key": make_model_key(f.get("brand"), title), "year": year,
-        "km": km, "color": f.get("color") or ld.get("color"), "engine": f.get("engine"),
-        "body": f.get("body"), "chassis": f.get("chassis"), "flags": " | ".join(flags),
+        "km": fix_km(km, year), "color": f.get("color") or ld.get("color"), "engine": f.get("engine"),
+        "body": body, "chassis": f.get("chassis"), "flags": " | ".join(flags),
         "description": desc, "fields_found": len(f),
     }
 
@@ -548,6 +660,11 @@ def format_alert(search, title, link, price, rec, a):
     L.append(f"قیمت: {esc(fmt_short(a['min']))} تا {esc(fmt_short(a['max']))}")
     if a.get("km_median") is not None and rec["km"] is not None:
         L.append(f"کارکرد میانه: {fmt_km(a['km_median'])} (این ماشین: {fmt_km(rec['km'])})")
+    if a.get("nearest"):
+        L += ["", "🔗 <b>نزدیک‌ترین همرده‌ها</b>"]
+        for price_, km_, year_, link_ in a["nearest"]:
+            L.append(f'• {fa(year_)} · {fmt_km(km_)} کم · {esc(fmt_short(price_))} تومان · '
+                     f'<a href="{html.escape(link_, quote=True)}">{site_name(link_)}</a>')
     L += ["━━━━━━━━━━━━", "", "🔧 <b>مشخصات</b>"]
     for label, val in (("سال", fa(rec["year"]) if rec["year"] else None),
                        ("کارکرد", fmt_km(rec["km"]) + " کیلومتر" if rec["km"] is not None else None),
@@ -576,10 +693,10 @@ def run(db, search, now, an, send, fetcher=fetch_details):
                           search.get("detail_delay", an["detail_delay"]))
         incomplete = complete = 0
         for lid, link, title, tries, card_year, card_km in pending:
-            rec = parse_detail(title, details[link]) if link in details else None
+            rec = parse_detail(title, details[link], an.get("desc_priority", True)) if link in details else None
             if rec is not None:  # the result card (Bama) already gave year/mileage: use it when the page did not
                 rec["year"] = rec["year"] if rec["year"] is not None else card_year
-                rec["km"] = rec["km"] if rec["km"] is not None else card_km
+                rec["km"] = rec["km"] if rec["km"] is not None else fix_km(card_km, rec["year"])
             if rec is None or rec["year"] is None or rec["km"] is None:
                 # page failed or came back without year/mileage: count the attempt, retry on a later run
                 incomplete += 1
@@ -618,7 +735,14 @@ def run(db, search, now, an, send, fetcher=fetch_details):
         if an.get("skip_damaged") and is_damaged(rec["body"], rec["chassis"], rec["flags"]):
             db.execute("UPDATE listings SET alerted=2 WHERE id=?", (rec["id"],))  # 2 = deliberately skipped
             continue
+        if an.get("skip_holding", True) and HOLDING_FLAG in (rec["flags"] or ""):
+            db.execute("UPDATE listings SET alerted=3 WHERE id=?", (rec["id"],))  # 3 = holding / pre-sale, skipped
+            continue
         a, need = evaluate(db, rec, an, now)
+        if a and an.get("max_discount_pct") and a["discount"] * 100 > an["max_discount_pct"]:
+            db.execute("UPDATE listings SET alerted=3 WHERE id=?", (rec["id"],))  # too good to be true: skipped
+            print(f"[{search['name']}] skipped (discount {a['discount'] * 100:.0f}% > {an['max_discount_pct']}%): {rec['title']}")
+            continue
         if a and a["discount"] * 100 >= need:
             a["days"] = an.get("peer_max_age_days")
             if send(format_alert(search, rec["title"], rec["link"], rec["price"], rec, a)) is False:
