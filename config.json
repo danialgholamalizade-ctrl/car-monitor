@@ -4,17 +4,15 @@
     {
       "name": "Shiraz cars 1.5-30 billion",
       "enabled": true,
-      "url": "https://divar.ir/s/shiraz/car?car_body_type=ALL_POSSIBLE_OPTIONS%2C&motor_status=healthy&price=1500000000-30000000000&production-year=1370-1405&usage=0-10000000",
+      "url": "https://divar.ir/s/shiraz/car?car_body_type=ALL_POSSIBLE_OPTIONS%2C&motor_status=healthy&production-year=1370-1405&usage=0-10000000",
       "selectors": {
         "card": "article.kt-post-card",
         "title": "h2.kt-post-card__title",
         "price": "div.kt-post-card__description:nth-of-type(2)"
       },
       "scrolls": 3,
-      "min_price": 1000000000,
       "exclude_words": [
-        "اجاره",
-        "تعویض"
+        "اجاره"
       ],
       "drop_pct": 3,
       "deal_pct": 0,
@@ -26,8 +24,6 @@
       "source": "bama",
       "url": "https://bama.ir/car/all/fars-shiraz?year=1370-1991,1406-2027",
       "scrolls": 8,
-      "min_price": 1500000000,
-      "max_price_cap": 30000000000,
       "detail_delay": [
         4,
         9
@@ -38,6 +34,24 @@
     }
   ],
   "analysis": {
-    "alert_discount_pct": 5
+    "alert_discount_pct": 5,
+    "max_discount_pct": 17,
+    "show_peers": 5,
+    "discount_tiers": [
+      [
+        3000000000,
+        7
+      ],
+      [
+        5000000000,
+        6
+      ],
+      [
+        null,
+        5
+      ]
+    ],
+    "split_fuel": true,
+    "keep_days": 60
   }
 }

@@ -26,20 +26,24 @@ DEFAULTS = {
     "year_tolerance": 1,            # peers may differ by this many years
     "km_tolerance_pct": 40,         # ...and by this percent of mileage (but at least km_tolerance_min)
     "km_tolerance_min": 30000,
-    "alert_discount_pct": 5,        # alert when price is at least this percent below the peer median
+    "alert_discount_pct": 5,        # fallback threshold when discount_tiers is empty
+    "discount_tiers": [],           # [[price below (toman), percent below peer median needed], ...]; None = no upper limit (config.json sets them)
     "peer_max_age_days": 10,        # compare only with ads seen in the last N days (inflation); 0 = use all
     "use_coarse": False,            # True = when an exact model has too few peers, compare with the model family (less reliable)
     "coarse_min_peers": 8,          # ...but demand more peers, because trims/versions differ in price
     "coarse_discount_pct": 10,      # ...and a bigger discount before alerting
     "body_adjust": True,            # compare with peers of the same body condition; see evaluate()
     "body_factor_min_samples": 5,   # ads of a body class needed to learn its price effect for one model
-    "max_discount_pct": 25,         # a discount this big is almost always a hidden problem or a pre-sale/holding ad: no alert
+    "max_discount_pct": 25,         # (config.json: 12) a discount this big is almost always a hidden problem: no alert, and the ad is kept OUT of the peer prices
     "skip_holding": True,           # pre-sale / holding / delivery-later ads are not real used-car offers
     "desc_priority": True,          # the seller's description overrides the spec form when they disagree
-    "skip_damaged": True,           # crashed/hit/scrap cars are cheap for a reason: never alert on them or use them as peers
+    "skip_damaged": True,           # crashed/hit/scrap/replaced-cabin cars are cheap for a reason: never alert on them or use them as peers
+    "show_peers": 3,                # (config.json: 5) nearest comparable ads listed under each alert
+    "split_fuel": False,            # True = dual-fuel (CNG) cars are compared only with CNG cars, the rest only with the rest
+    "keep_days": 0,                 # (config.json: 60) ads not seen for this many days are deleted from the database (0 = keep everything)
 }
 
-DAMAGE_WORDS = ("تصادف", "ضربه", "اوراق")
+DAMAGE_WORDS = ("تصادف", "ضربه", "اوراق", "اتاق تعویض", "قطعه تعویض")
 
 
 def is_damaged(body, chassis, flags):
@@ -52,6 +56,8 @@ NEW_COLUMNS = {
     "model_key": "TEXT", "year": "INTEGER", "km": "INTEGER", "color": "TEXT", "engine": "TEXT",
     "body": "TEXT", "chassis": "TEXT", "flags": "TEXT", "description": "TEXT",
     "details_at": "TEXT", "alerted": "INTEGER DEFAULT 0", "detail_tries": "INTEGER DEFAULT 0",
+    "excluded": "INTEGER DEFAULT 0",   # 1 = suspicious / reported ad: never used as a peer price
+    "fuel": "TEXT",                    # 'cng' | 'petrol' | 'unknown' (read from the title and the description)
 }
 MAX_DETAIL_TRIES = 3          # an ad page that stays incomplete is retried this many times, then given up
 READY_TEXT = "کارکرد"         # label that must be on the page before it is read
@@ -131,7 +137,7 @@ _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789"
 # ---------- text helpers ----------
 def norm(text):
     """Latin digits, Persian letters, ZWNJ -> space, collapsed spaces (newlines kept)."""
-    t = (text or "").translate(_DIGITS).replace("‌", " ").replace("ي", "ی").replace("ك", "ک")
+    t = (text or "").translate(_DIGITS).replace("‌", " ").replace("ي", "ی").replace("ك", "ک").replace("ـ", "")   # also strips the kashida: 'تعویـض' 
     return "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in t.splitlines())
 
 
@@ -252,8 +258,38 @@ _PANEL_NEAR_PAINT = re.compile(_PANEL + r"\S*(?:\s+\S+){0,4}?\s+(?<!کم)رنگ(
                                  r"|(?<!کم)رنگ(?!\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه))"
                                  r"(?:\s+\S+){0,4}?\s+" + _PANEL)
 _COLOR_AFTER = re.compile(r"رنگ\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه)")
-_BODYWORK = re.compile(r"صافکاری|ضربه ?خور|ترمیم")
+_BODYWORK = re.compile(r"صافکاری|ضربه ?خور|ترمیم|\bpdr\b|پی ?دی ?(?:آر|ار)", re.I)   # PDR (paintless dent repair) counts as bodywork
+# 'اتاق تعویض' (replaced body shell), 'تعویض اتاق', 'اتاق 85' ...: a seriously repaired car
+_CABIN = re.compile(r"اتاق\s*(?:\S+\s+){0,2}?(?:تعویض|عوض|تعویضی)|(?:تعویض|عوض)\s*(?:\S+\s+)?اتاق|اتاق\s*\d+")
 _CLEAN_CLAIM = re.compile(r"(?:بدون|بی) ?(?:هیچ ?)?(?:رنگ|صافکاری)|رنگ ?ندار[دهن]|هیچ ?(?:رنگ|صافکاری)ی? ?ندار|رنگ ?نشده")
+
+
+# ---- "تعویض" rule: an ad that says some part was replaced (door, hood, engine ...) is never alerted nor used as a peer.
+# Allowed: plate change, routine maintenance/consumables, gear-shift indicator, swap-for-another-car offers.
+_PLATE = re.compile(r"تعویض\s*پلاک|پلاک\s*(?:\S+\s+){0,2}?تعویض|تعویض\s*شماره|عوض\s*کردن\s*پلاک")
+_REPLACE = re.compile(r"تعویض|عوض\s*(?:شده|شد|کرده|کردم|کردیم|گردیده|شدن)")
+_REPLACE_OK = re.compile(
+    r"مصرفی|به ?موقع|روغن|فیلتر|لاستیک|تایر|چرخ|باتری|باطری|لنت|تسمه|شمع|وایر|کیت|هرزگرد|زنجیر|دینام|روکش|رادیات|رادیاتور|دیسک|صفحه|کلاچ|"
+    r"ترمز|کمک ?فنر|برف ?پاک|مستهلک|سرویس|واتر ?پمپ|ضد ?یخ|بلبرینگ|"
+    r"نشانگر|راهنمای تعویض|تعویض ?دنده|تعویض ?روغنی|"
+    r"تعویض ?(?:با|به|هم|میکنم|می ?کنم|میشه|می ?شود|دارم|ندارم|نمیکنم)|(?:امکان|قابل|مشتری|پذیرای|فقط) ?تعویض|تعویض ?(?:ماشین|خودرو)|معاوضه")
+
+
+def replacement_in(text):
+    """First clause of `text` that says a part of the car was replaced (None when there is none or it is harmless)."""
+    t = norm(text or "")
+    for cl in _CLAUSE_SPLIT.split(t):
+        cl = cl.strip()
+        if not cl or _NEG_CLAUSE.search(cl):
+            continue
+        cl = _PLATE.sub(" ", cl)
+        if not _REPLACE.search(cl) or _REPLACE_OK.search(cl):
+            continue
+        rest = re.sub(r"\s+", "", _REPLACE.sub("", cl))
+        if len(rest) < 3:      # only the bare verb
+            continue
+        return cl[:50]
+    return None
 
 
 def read_description(desc, title=""):
@@ -264,7 +300,8 @@ def read_description(desc, title=""):
     head = norm(title or "") + " " + t[:100]
     head_hit = any(not re.search(r"(?:بخاطر|به ?خاطر|بدلیل|به ?دلیل|وجه|برنده شده)\s*\S*\s*$", head[max(0, m.start() - 22):m.start()])
                    for m in HOLDING_HEAD_RE.finditer(head))
-    out = {"holding": bool(HOLDING_RE.search(t) or head_hit), "paint": None, "bodywork": False, "clean_claim": False, "evidence": []}
+    out = {"holding": bool(HOLDING_RE.search(t) or head_hit), "paint": None, "bodywork": False, "clean_claim": False,
+           "cabin": False, "replaced": False, "evidence": []}
     zones = set()
     for cl in _CLAUSE_SPLIT.split(t):
         cl = cl.strip()
@@ -274,6 +311,8 @@ def read_description(desc, title=""):
             out["clean_claim"] = True
         if _NEG_CLAUSE.search(cl):
             continue
+        if _CABIN.search(cl):
+            out["cabin"] = True; out["cabin_text"] = out.get("cabin_text") or cl[:50]
         if _PAINT_ALL.search(cl):
             out["paint"] = "all"; out["evidence"].append(cl[:60]); continue
         if _BODYWORK.search(cl):
@@ -286,6 +325,9 @@ def read_description(desc, title=""):
             hits = {p for p in PANELS if p in cl}
             zones |= hits or {cl[:20]}
             out["evidence"].append(cl[:60])
+    rep_cl = replacement_in(t) or replacement_in(title)
+    if rep_cl and not out["cabin"]:
+        out["replaced"] = True; out["replaced_text"] = rep_cl
     if out["paint"] != "all" and zones:
         out["paint"] = len(zones)
     return out
@@ -311,6 +353,22 @@ def body_from_description(spec_body, desc_info):
                                                    or norm(spec_body).startswith("رنگ شدگی")):
         return "سالم و بی خط و خش", "توضیحات آگهی: بدون رنگ/صافکاری"
     return spec_body, None
+
+
+_FUEL_CNG = re.compile(r"دو ?گانه ?(?:سوز)?|گاز ?سوز|گاز ?سیمی|\bcng\b", re.I)
+_FUEL_PETROL = re.compile(r"تک ?سوز|بنزینی|بدون گاز|گاز ندار|فاقد گاز|بی ?گاز|فقط بنزین|دو ?گانه ?(?:سوز)? ?(?:نیست|ندار)", re.I)
+
+
+def fuel_of(title, desc):
+    """'petrol' when the seller says single-fuel / no gas, 'cng' when dual-fuel or gas is mentioned, else 'unknown'."""
+    t = norm((title or "") + " " + (desc or ""))
+    if _FUEL_PETROL.search(t):
+        return "petrol"
+    return "cng" if _FUEL_CNG.search(t) else "unknown"
+
+
+def fuel_group(fuel):
+    return "cng" if fuel == "cng" else "other"
 
 
 def fix_km(km, year, solar_now=None):
@@ -377,7 +435,85 @@ def ensure_schema(db):
         db.execute("UPDATE listings SET km=km*1000 WHERE km>0 AND km<1000 AND year IS NOT NULL AND year<=?",
                    (datetime.now().year - 621 - 2,))
         db.execute("PRAGMA user_version=2")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_listings_model ON listings(model_key)")
     db.commit()
+
+
+def prune_old(db, now, days):
+    """Delete ads (and their price history) that have not been seen for `days` days. Returns the number removed."""
+    if not days:
+        return 0
+    try:
+        cutoff = (datetime.fromisoformat(now) - timedelta(days=days)).isoformat(timespec="seconds")
+    except (ValueError, TypeError):
+        return 0
+    ids = [r[0] for r in db.execute("SELECT id FROM listings WHERE last_seen<?", (cutoff,))]
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        db.execute(f"DELETE FROM price_history WHERE id IN ({marks})", chunk)
+        db.execute(f"DELETE FROM listings WHERE id IN ({marks})", chunk)
+    db.commit()
+    return len(ids)
+
+
+def cleanup_db(db, an, now, force=False):
+    """One-time (PRAGMA user_version < 3) tidy-up of the stored ads with the current rules:
+    1) re-read every stored description (holding ads, replaced cabin, paint/bodywork, PDR);
+    2) keep ads that are suspiciously cheap (more than max_discount_pct under their peers) out of the peer prices.
+    Returns a dict of counters."""
+    if not force and db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+        return None
+    stats = {"reparsed": 0, "holding": 0, "cabin": 0, "replaced": 0, "body_changed": 0, "excluded": 0, "fuel_set": 0}
+    for lid, title, desc in db.execute("SELECT id, title, description FROM listings WHERE fuel IS NULL").fetchall():
+        db.execute("UPDATE listings SET fuel=? WHERE id=?", (fuel_of(title, desc), lid))
+        stats["fuel_set"] += 1
+    db.commit()
+    rows = db.execute("SELECT id, title, body, flags, description FROM listings "
+                      "WHERE description IS NOT NULL AND description!='' AND details_at IS NOT NULL").fetchall()
+    for lid, title, body, flags, desc in rows:
+        info = read_description(desc, title)
+        stats["reparsed"] += 1
+        fl = flags or ""
+        add = []
+        if info["holding"] and HOLDING_FLAG not in fl:
+            add.append(HOLDING_FLAG); stats["holding"] += 1
+        if info.get("cabin") and CABIN_FLAG not in fl:
+            add.append(f"{CABIN_FLAG} ({info['cabin_text']})"); stats["cabin"] += 1
+        elif info.get("replaced") and REPLACED_FLAG not in fl and CABIN_FLAG not in fl:
+            add.append(f"{REPLACED_FLAG} ({info['replaced_text']})"); stats["replaced"] += 1
+        new_body, note = body_from_description(body, info)
+        if note and new_body != body:
+            stats["body_changed"] += 1
+            add.append(f"{note} ({'؛ '.join(info['evidence'][:2])})" if info["evidence"] else note)
+            body = new_body
+        if add:
+            db.execute("UPDATE listings SET body=?, flags=? WHERE id=?",
+                       (body, " | ".join([x for x in [fl] + add if x]), lid))
+    db.commit()
+    limit = an.get("max_discount_pct")
+    if limit:
+        keys = ("id", "price", "year", "km", "model_key", "body", "chassis", "flags", "link", "fuel")
+        for _ in range(2):   # a second pass: the medians are cleaner once the first outliers are out
+            cutoff = peer_cutoff(now, an.get("peer_max_age_days") or 10)
+            sql = ("SELECT id, last_price, year, km, model_key, body, chassis, flags, link, fuel FROM listings "
+                   "WHERE last_price IS NOT NULL AND year IS NOT NULL AND km IS NOT NULL AND model_key IS NOT NULL "
+                   "AND COALESCE(excluded,0)=0" + (" AND last_seen>=?" if cutoff else ""))
+            changed = 0
+            for row in db.execute(sql, [cutoff] if cutoff else []).fetchall():
+                rec = dict(zip(keys, row))
+                if is_damaged(rec["body"], rec["chassis"], rec["flags"]) or HOLDING_FLAG in (rec["flags"] or ""):
+                    continue
+                a, _need = evaluate(db, rec, an, now)
+                if a and a["discount"] * 100 > limit:
+                    db.execute("UPDATE listings SET excluded=1 WHERE id=?", (rec["id"],))
+                    stats["excluded"] += 1; changed += 1
+            db.commit()
+            if not changed:
+                break
+    db.execute("PRAGMA user_version=3")
+    db.commit()
+    return stats
 
 
 def peer_cutoff(now, days):
@@ -422,12 +558,12 @@ def get_peer_rows_full(db, rec, an, now=None, coarse=False, group=None):
         fam = coarse_key(rec["model_key"])
         if not fam:
             return []
-        sql = ("SELECT last_price, year, km, body, chassis, flags, link FROM listings WHERE (model_key=? OR substr(model_key,1,?)=?) "
-               "AND id!=? AND last_price IS NOT NULL")
+        sql = ("SELECT last_price, year, km, body, chassis, flags, link, fuel FROM listings WHERE (model_key=? OR substr(model_key,1,?)=?) "
+               "AND id!=? AND last_price IS NOT NULL AND COALESCE(excluded,0)=0")
         args = [fam, len(fam) + 1, fam + " ", rec["id"]]
     else:
-        sql = ("SELECT last_price, year, km, body, chassis, flags, link FROM listings "
-               "WHERE model_key=? AND id!=? AND last_price IS NOT NULL")
+        sql = ("SELECT last_price, year, km, body, chassis, flags, link, fuel FROM listings "
+               "WHERE model_key=? AND id!=? AND last_price IS NOT NULL AND COALESCE(excluded,0)=0")
         args = [rec["model_key"], rec["id"]]
     cutoff = peer_cutoff(now, an.get("peer_max_age_days"))
     if cutoff:
@@ -435,7 +571,9 @@ def get_peer_rows_full(db, rec, an, now=None, coarse=False, group=None):
         args.append(cutoff)
     # the same car posted on two different sites (identical price, year and mileage) counts once
     seen = {(rec.get("price"), rec["year"], rec["km"]): {_site_of(rec.get("link"))}}
-    for price, year, km, body, chassis, flags, link in db.execute(sql, args):
+    split_fuel = an.get("split_fuel")
+    want_fuel = fuel_group(rec.get("fuel"))
+    for price, year, km, body, chassis, flags, link, fuel in db.execute(sql, args):
         if year is None or km is None:
             continue  # ads whose page could not be read are never used as peers
         sites = seen.setdefault((price, year, km), set())
@@ -446,6 +584,8 @@ def get_peer_rows_full(db, rec, an, now=None, coarse=False, group=None):
             continue  # a crashed car's price says nothing about the price of a healthy one
         if HOLDING_FLAG in (flags or ""):
             continue  # pre-sale / holding prices are not used-car prices
+        if split_fuel and fuel_group(fuel) != want_fuel:
+            continue  # dual-fuel and petrol-only cars are compared separately
         if group is not None and body_group(body) != group:
             continue  # like-for-like: same body condition only
         if abs(year - rec["year"]) > an["year_tolerance"]:
@@ -468,7 +608,8 @@ def learn_body_factor(db, rec, an, now, grp):
     price / (median price of its clean peers) over the model's ads of that class. Needs body_factor_min_samples
     such ads (each with >= 3 clean peers); otherwise falls back to the fixed table. Returns (factor, samples, source)."""
     cutoff = peer_cutoff(now, 3 * (an.get("peer_max_age_days") or 10))
-    sql = "SELECT id, last_price, year, km, body, chassis, flags FROM listings WHERE model_key=? AND last_price IS NOT NULL"
+    sql = ("SELECT id, last_price, year, km, body, chassis, flags FROM listings "
+           "WHERE model_key=? AND last_price IS NOT NULL AND COALESCE(excluded,0)=0")
     args = [rec["model_key"]]
     if cutoff:
         sql += " AND last_seen>=?"
@@ -489,12 +630,20 @@ def learn_body_factor(db, rec, an, now, grp):
     return body_factor(rec.get("body")), 0, "table"
 
 
+def tier_need(price, an):
+    """Percent below the peer median that is needed for an alert, by price level (cheaper cars need a bigger gap)."""
+    for limit, pct in an.get("discount_tiers") or []:
+        if limit is None or price < limit:
+            return pct
+    return an["alert_discount_pct"]
+
+
 def evaluate(db, rec, an, now):
     """Peer comparison for one ad: exact model first, then (optionally) the model family.
     With body_adjust the ad is compared with peers of the SAME body condition; if there are too few of those,
     with clean-body peers scaled by how much cheaper this body condition is (learned for the model, else a table).
     Returns (assessment or None, discount percent needed for an alert)."""
-    need = an["alert_discount_pct"]
+    need = tier_need(rec["price"], an)
     adjust = an.get("body_adjust")
     grp = body_group(rec.get("body")) if adjust else None
     rows = get_peer_rows_full(db, rec, an, now, group=grp)
@@ -591,6 +740,8 @@ def fetch_details(links, description_selector="", delay_range=(8, 20)):
 
 
 HOLDING_FLAG = "هلدینگ/پیش‌فروش"
+CABIN_FLAG = "اتاق تعویض"
+REPLACED_FLAG = "قطعه تعویض"
 
 
 def parse_detail(title, detail, desc_priority=True):
@@ -613,6 +764,10 @@ def parse_detail(title, detail, desc_priority=True):
             flags.append(f"{note} ({'؛ '.join(info['evidence'][:2])})" if info["evidence"] else note)
         if info["holding"]:
             flags.append(HOLDING_FLAG)
+        if info.get("cabin"):
+            flags.append(f"{CABIN_FLAG} ({info['cabin_text']})")
+        elif info.get("replaced"):
+            flags.append(f"{REPLACED_FLAG} ({info['replaced_text']})")
     ld = detail.get("ld") or {}
     year = parse_year(f.get("year"))
     if year is None and ld.get("productionDate"):
@@ -628,7 +783,7 @@ def parse_detail(title, detail, desc_priority=True):
         "model_key": make_model_key(f.get("brand"), title), "year": year,
         "km": fix_km(km, year), "color": f.get("color") or ld.get("color"), "engine": f.get("engine"),
         "body": body, "chassis": f.get("chassis"), "flags": " | ".join(flags),
-        "description": desc, "fields_found": len(f),
+        "description": desc, "fuel": fuel_of(title, desc), "fields_found": len(f),
     }
 
 
@@ -668,7 +823,8 @@ def format_alert(search, title, link, price, rec, a):
     L += ["━━━━━━━━━━━━", "", "🔧 <b>مشخصات</b>"]
     for label, val in (("سال", fa(rec["year"]) if rec["year"] else None),
                        ("کارکرد", fmt_km(rec["km"]) + " کیلومتر" if rec["km"] is not None else None),
-                       ("رنگ", rec["color"]), ("موتور", rec["engine"]), ("بدنه", rec["body"]),
+                       ("رنگ", rec["color"]), ("موتور", rec["engine"]),
+                       ("سوخت", {"cng": "دوگانه‌سوز", "petrol": "بنزینی"}.get(rec.get("fuel"))), ("بدنه", rec["body"]),
                        ("شاسی", rec["chassis"])):
         if val:
             L.append(f"{label}: {esc(val)}")
@@ -725,11 +881,11 @@ def run(db, search, now, an, send, fetcher=fetch_details):
     since = peer_cutoff(now, 1)
     cond, arg = ("last_seen>=?", since) if since else ("last_seen=?", now)
     rows = db.execute(
-        "SELECT id, title, link, last_price, model_key, year, km, color, engine, body, chassis, flags, description "
+        "SELECT id, title, link, last_price, model_key, year, km, color, engine, body, chassis, flags, description, fuel "
         f"FROM listings WHERE search=? AND {cond} AND alerted=0 AND details_at IS NOT NULL "
         "AND model_key IS NOT NULL", (search["name"], arg)).fetchall()
     keys = ("id", "title", "link", "price", "model_key", "year", "km", "color", "engine", "body", "chassis",
-            "flags", "description")
+            "flags", "description", "fuel")
     for row in rows:
         rec = dict(zip(keys, row))
         if an.get("skip_damaged") and is_damaged(rec["body"], rec["chassis"], rec["flags"]):
@@ -740,7 +896,7 @@ def run(db, search, now, an, send, fetcher=fetch_details):
             continue
         a, need = evaluate(db, rec, an, now)
         if a and an.get("max_discount_pct") and a["discount"] * 100 > an["max_discount_pct"]:
-            db.execute("UPDATE listings SET alerted=3 WHERE id=?", (rec["id"],))  # too good to be true: skipped
+            db.execute("UPDATE listings SET alerted=3, excluded=1 WHERE id=?", (rec["id"],))  # too good to be true: no alert, and it must not drag the peer prices down
             print(f"[{search['name']}] skipped (discount {a['discount'] * 100:.0f}% > {an['max_discount_pct']}%): {rec['title']}")
             continue
         if a and a["discount"] * 100 >= need:

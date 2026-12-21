@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 import analysis
+import reports
 
 BASE = Path(__file__).resolve().parent
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
@@ -93,6 +94,8 @@ def listing_id(link):
 def passes_filters(item, s):
     title = item["title"].lower()
     if any(w.lower() in title for w in s.get("exclude_words", [])):
+        return False
+    if analysis.replacement_in(item["title"]):   # a part was replaced (plate change, maintenance, swap offers are fine)
         return False
     inc = s.get("include_words", [])
     if inc and not any(w.lower() in title for w in inc):
@@ -400,6 +403,29 @@ def diagnose(db_path, limit=3):
 
 
 # ---------- main ----------
+def tidy(db, an):
+    """Housekeeping at the start of every real run; a failure here must never stop the price tracking."""
+    stamp = datetime.now().isoformat(timespec="seconds")
+    try:
+        stats = analysis.cleanup_db(db, an, stamp)
+        if stats:
+            print(f"[cleanup] one-time database tidy-up: {stats}")
+    except Exception as e:
+        print(f"[cleanup] failed: {e}", file=sys.stderr)
+    try:
+        removed = analysis.prune_old(db, stamp, an.get("keep_days"))
+        if removed:
+            print(f"[cleanup] removed {removed} ads not seen for {an.get('keep_days')} days")
+    except Exception as e:
+        print(f"[cleanup] prune failed: {e}", file=sys.stderr)
+    try:
+        admin = os.environ.get("TELEGRAM_ADMIN_ID", "").strip()      # a GitHub secret: the id is not written in the public repo
+        reports.process_reports(db, int(admin) if admin.lstrip("-").isdigit() else None,
+                                os.environ.get("TELEGRAM_CHAT_ID"), os.environ.get("TELEGRAM_BOT_TOKEN"), now=stamp)
+    except Exception as e:
+        print(f"[reports] failed: {e}", file=sys.stderr)
+
+
 def report(db):
     for (name,) in db.execute("SELECT DISTINCT search FROM listings"):
         ps = [r[0] for r in db.execute("SELECT last_price FROM listings WHERE search=?", (name,)) if r[0]]
@@ -458,6 +484,8 @@ def main():
         return
     # --dry-run must not touch the filesystem, so the database is opened only for real runs
     db = None if args.dry_run else open_db(db_path)
+    if db is not None:
+        tidy(db, an)
 
     notify = make_notifier()
     for i, s in enumerate(x for x in cfg["searches"] if x.get("enabled", True)):
