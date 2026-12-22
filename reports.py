@@ -7,6 +7,7 @@ The admin forwards an alert from the channel to the alert bot (private chat). On
   4) stores the report (text of the alert + the reason) in the `reports` table for later review.
 A plain text message from the admin after a forward (or a reply to the forwarded message) is saved as the reason."""
 import hashlib
+import re
 import sys
 from datetime import datetime
 
@@ -15,12 +16,34 @@ def ensure(db):
     db.execute("CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id TEXT, link TEXT, "
                "title TEXT, price INTEGER, alert_text TEXT, reason TEXT, channel_message_id INTEGER, "
                "reported_at TEXT, deleted INTEGER DEFAULT 0)")
+    db.execute("CREATE TABLE IF NOT EXISTS sent_alerts(listing_id TEXT PRIMARY KEY, message_id INTEGER, sent_at TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
     db.commit()
 
 
 def listing_id(link):
     return hashlib.sha1(link.split("?")[0].encode()).hexdigest()[:16]
+
+
+_URL = re.compile(r"https?://[^\s<>\"']*(?:divar\.ir|bama\.ir)[^\s<>\"']*")
+
+
+def link_in_text(text):
+    """The last Divar/Bama link written in a plain text (what the admin pastes into the bot)."""
+    urls = _URL.findall(text or "")
+    return urls[-1] if urls else None
+
+
+def record_sent(db, sent, now=None):
+    """Remember which channel message belongs to which ad: [(ad link, telegram message id), ...]. Lets the admin report
+    an alert by pasting the ad link (the channel forbids forwarding)."""
+    ensure(db)
+    now = now or datetime.now().isoformat(timespec="seconds")
+    for link, mid in sent:
+        if link and mid:
+            db.execute("INSERT OR REPLACE INTO sent_alerts(listing_id, message_id, sent_at) VALUES(?,?,?)",
+                       (listing_id(link), int(mid), now))
+    db.commit()
 
 
 def ad_link_of(msg):
@@ -123,6 +146,9 @@ def _handle(db, m, channel_id, api, say, now):
         parts.append("اگه می‌خوای دلیلش رو بنویسی، همین‌جا یه پیام متنی بفرست.")
         say("\n".join(parts))
         return 1
+    link = (ad_link_of(m) or link_in_text(text)) if text else None
+    if link and not text.startswith("/"):
+        return _report_by_link(db, m, text, link, channel_id, api, say, now)
     if text and not text.startswith("/"):
         target = None
         rt = m.get("reply_to_message") or {}
@@ -137,5 +163,43 @@ def _handle(db, m, channel_id, api, say, now):
             say("📝 دلیل ثبت شد.")
         return 0
     if text.startswith(("/start", "/help")):
-        say("آگهی بد رو از کانال برام فوروارد کن. حذف می‌شه و از مقایسه‌ها کنار می‌ره. بعدش دلیلش رو یه پیام متنی بنویس.")
+        say("لینک آگهیِ بد رو (از داخل اعلان باز کن و آدرسش رو کپی کن) برام بفرست؛ می‌تونی تو همون پیام بعد از لینک دلیلش رو هم بنویسی. حذف می‌شه و از مقایسه‌ها کنار می‌ره.")
     return 0
+
+
+def _report_by_link(db, m, text, link, channel_id, api, say, now):
+    """Report an ad by its link: exclude it, delete its channel alert (when we know the message id), save the reason."""
+    lid = listing_id(link)
+    if db.execute("SELECT 1 FROM reports WHERE listing_id=?", (lid,)).fetchone():
+        say("این آگهی قبلاً گزارش شده بود.")
+        return 0
+    ad = db.execute("SELECT id, title, last_price FROM listings WHERE id=?", (lid,)).fetchone()
+    sent = db.execute("SELECT message_id FROM sent_alerts WHERE listing_id=?", (lid,)).fetchone()
+    ch_msg = sent[0] if sent else None
+    if ad:
+        db.execute("UPDATE listings SET excluded=1, alerted=4 WHERE id=?", (ad[0],))
+    deleted = 0
+    if ch_msg:
+        try:
+            api("deleteMessage", {"chat_id": channel_id, "message_id": ch_msg})
+            deleted = 1
+        except Exception as e:
+            print(f"[reports] could not delete channel message {ch_msg}: {e}", file=sys.stderr)
+    reason = _URL.sub("", text).strip(" \n:-–—،") or None
+    db.execute("INSERT INTO reports(listing_id, link, title, price, alert_text, reason, channel_message_id, "
+               "reported_at, deleted) VALUES(?,?,?,?,?,?,?,?,?)",
+               (lid, link, ad[1] if ad else None, ad[2] if ad else None, None,
+                reason[:1000] if reason else None, ch_msg, now, deleted))
+    db.commit()
+    parts = ["✅ گزارش ثبت شد."]
+    parts.append("آگهی از مقایسه‌ها کنار رفت." if ad else "⚠️ آگهی توی دیتابیس پیدا نشد (فقط گزارش ثبت شد).")
+    if deleted:
+        parts.append("پیام از کانال حذف شد.")
+    elif not ch_msg:
+        parts.append("⚠️ شماره‌ی پیام این اعلان ذخیره نشده (اعلان‌های قبل از این نسخه)؛ پیام رو خودت از کانال پاک کن.")
+    else:
+        parts.append("⚠️ پیام از کانال حذف نشد (ربات باید دسترسی Delete messages داشته باشه و پیام کمتر از ۴۸ ساعت قدمت داشته باشه).")
+    if not reason:
+        parts.append("اگه می‌خوای دلیلش رو بنویسی، همین‌جا یه پیام متنی بفرست.")
+    say("\n".join(parts))
+    return 1

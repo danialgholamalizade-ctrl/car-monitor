@@ -163,6 +163,29 @@ def process(search, items, db, notify, now=None):
 
 
 # ---------- notifications ----------
+SENT = []   # (ad link, telegram message id) of the alerts delivered in this run; saved to the db by flush_sent
+
+
+def _remember_sent(text, r):
+    try:
+        mid = r.json()["result"]["message_id"]
+        links = re.findall(r"https?://[^\s<>\"']*(?:divar\.ir|bama\.ir)[^\s<>\"']*", html.unescape(text))
+        if links:
+            SENT.append((links[-1], mid))
+    except Exception:
+        pass
+
+
+def flush_sent(db):
+    if db is None or not SENT:
+        return
+    try:
+        reports.record_sent(db, SENT)
+    except Exception as e:
+        print(f"[reports] could not save message ids: {e}", file=sys.stderr)
+    SENT.clear()
+
+
 def send_text(text):
     """Print the alert and, if configured, send it to Telegram."""
     print("[alert]\n" + text + "\n")
@@ -182,6 +205,7 @@ def send_text(text):
             r = requests.post(url, data={"chat_id": chat, "text": plain[:4000],
                                          "disable_web_page_preview": "true"}, timeout=30)
         if r.ok:
+            _remember_sent(text, r)
             return True
         print(f"[telegram] not delivered, HTTP {r.status_code}", file=sys.stderr)
     except Exception as e:
@@ -510,6 +534,7 @@ def main():
                 analysis.run(db, s, stamp, an, send_text)
             except Exception as e:  # analysis problems must never break price tracking
                 print(f"[{s['name']}] analysis failed: {e}", file=sys.stderr)
+        flush_sent(db)
 
 
 if __name__ == "__main__":
