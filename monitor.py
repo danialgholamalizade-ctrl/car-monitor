@@ -153,10 +153,24 @@ def process(search, items, db, notify, now=None):
                 db.execute("UPDATE listings SET last_price=? WHERE id=?", (it["price"], lid))
                 db.execute("INSERT INTO price_history VALUES (?,?,?)", (lid, it["price"], now))
                 if it["price"] < old * (1 - drop_pct):
+                    info = db.execute("SELECT year, km, color, engine, body, chassis, flags, excluded, alerted "
+                                      "FROM listings WHERE id=?", (lid,)).fetchone()
+                    info = dict(zip(("year", "km", "color", "engine", "body", "chassis", "flags", "excluded", "alerted"),
+                                    info or ()))
+                    # no drop alert for: a huge "drop" (the seller fixed a typo / hid the price), damaged or replaced-part
+                    # or holding ads, and ads the admin reported or the system excluded
+                    why = None
+                    if it["price"] < old * (1 - search.get("max_drop_pct", 30) / 100):
+                        why = "drop too big, probably a price edit"
+                    elif info.get("excluded") or info.get("alerted") == 4:
+                        why = "excluded / reported ad"
+                    elif analysis.is_damaged(info.get("body"), info.get("chassis"), info.get("flags")) or \
+                            analysis.HOLDING_FLAG in (info.get("flags") or ""):
+                        why = "damaged / replaced part / holding ad"
+                    if why:
+                        print(f"[{name}] drop alert skipped ({why}): {it['title'][:40]}")
+                        continue
                     drops += 1
-                    info = db.execute("SELECT year, km, color, engine, body, chassis, flags FROM listings WHERE id=?",
-                                      (lid,)).fetchone()
-                    info = dict(zip(("year", "km", "color", "engine", "body", "chassis", "flags"), info or ()))
                     notify("DROP", search, it, {"old": old, "info": info})
     db.commit()
     return {"new": new, "drops": drops, "first_run": first_run}
@@ -436,6 +450,12 @@ def tidy(db, an):
             print(f"[cleanup] one-time database tidy-up: {stats}")
     except Exception as e:
         print(f"[cleanup] failed: {e}", file=sys.stderr)
+    try:
+        n = analysis.exclude_implausible(db, an.get("min_valid_price"))
+        if n:
+            print(f"[cleanup] {n} ads with a placeholder price kept out of the peer prices")
+    except Exception as e:
+        print(f"[cleanup] price check failed: {e}", file=sys.stderr)
     try:
         removed = analysis.prune_old(db, stamp, an.get("keep_days"))
         if removed:

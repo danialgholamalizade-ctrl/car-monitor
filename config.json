@@ -16,7 +16,8 @@
       ],
       "drop_pct": 3,
       "deal_pct": 0,
-      "alert_on_first_run": false
+      "alert_on_first_run": false,
+      "min_price": 100000000
     },
     {
       "name": "Bama Shiraz cars",
@@ -30,7 +31,8 @@
       ],
       "drop_pct": 3,
       "deal_pct": 0,
-      "alert_on_first_run": false
+      "alert_on_first_run": false,
+      "min_price": 100000000
     }
   ],
   "analysis": {
@@ -48,6 +50,7 @@
       ]
     ],
     "split_fuel": true,
-    "keep_days": 60
+    "keep_days": 60,
+    "min_valid_price": 100000000
   }
 }

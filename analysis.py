@@ -34,7 +34,8 @@ DEFAULTS = {
     "coarse_discount_pct": 10,      # ...and a bigger discount before alerting
     "body_adjust": True,            # compare with peers of the same body condition; see evaluate()
     "body_factor_min_samples": 5,   # ads of a body class needed to learn its price effect for one model
-    "max_discount_pct": 25,         # (config.json: 12) a discount this big is almost always a hidden problem: no alert, and the ad is kept OUT of the peer prices
+    "max_discount_pct": 25,         # (config.json: 17) a discount this big is almost always a hidden problem: no alert, and the ad is kept OUT of the peer prices
+    "min_valid_price": 0,           # toman: "prices" below this are placeholders (e.g. 10 000), never used as peers
     "skip_holding": True,           # pre-sale / holding / delivery-later ads are not real used-car offers
     "desc_priority": True,          # the seller's description overrides the spec form when they disagree
     "skip_damaged": True,           # crashed/hit/scrap/replaced-cabin cars are cheap for a reason: never alert on them or use them as peers
@@ -43,7 +44,7 @@ DEFAULTS = {
     "keep_days": 0,                 # (config.json: 60) ads not seen for this many days are deleted from the database (0 = keep everything)
 }
 
-DAMAGE_WORDS = ("تصادف", "ضربه", "اوراق", "اتاق تعویض", "قطعه تعویض")
+DAMAGE_WORDS = ("تصادف", "ضربه", "اوراق", "اتاق تعویض", "قطعه تعویض", "فقط معاوضه")
 
 
 def is_damaged(body, chassis, flags):
@@ -267,6 +268,10 @@ _CLEAN_CLAIM = re.compile(r"(?:بدون|بی) ?(?:هیچ ?)?(?:رنگ|صافکا
 # ---- "تعویض" rule: an ad that says some part was replaced (door, hood, engine ...) is never alerted nor used as a peer.
 # Allowed: plate change, routine maintenance/consumables, gear-shift indicator, swap-for-another-car offers.
 _PLATE = re.compile(r"تعویض\s*پلاک|پلاک\s*(?:\S+\s+){0,2}?تعویض|تعویض\s*شماره|عوض\s*کردن\s*پلاک")
+# negations for "replaced" wording: unlike _NEG_CLAUSE, "کارخانه/فابریک/اصل" do NOT cancel it ("گلگیر تعویض کارخانه" is a replaced fender)
+_NEG_REPL = re.compile(r"بدون|\bنه\b|ندار[دهن]|نداشته|نشده|نخورده|نکرده|نیست")
+# "only for swapping": the price is not a real sale price
+_SWAP_ONLY = re.compile(r"(?:فقط|صرفا|صرفاً|تنها)\s*(?:جهت|برای|به ?منظور|بهدف)?\s*(?:معاوضه|تعویض)")
 _REPLACE = re.compile(r"تعویض|عوض\s*(?:شده|شد|کرده|کردم|کردیم|گردیده|شدن)")
 _REPLACE_OK = re.compile(
     r"مصرفی|به ?موقع|روغن|فیلتر|لاستیک|تایر|چرخ|باتری|باطری|لنت|تسمه|شمع|وایر|کیت|هرزگرد|زنجیر|دینام|روکش|رادیات|رادیاتور|دیسک|صفحه|کلاچ|"
@@ -280,7 +285,7 @@ def replacement_in(text):
     t = norm(text or "")
     for cl in _CLAUSE_SPLIT.split(t):
         cl = cl.strip()
-        if not cl or _NEG_CLAUSE.search(cl):
+        if not cl or _NEG_REPL.search(cl):
             continue
         cl = _PLATE.sub(" ", cl)
         if not _REPLACE.search(cl) or _REPLACE_OK.search(cl):
@@ -301,7 +306,7 @@ def read_description(desc, title=""):
     head_hit = any(not re.search(r"(?:بخاطر|به ?خاطر|بدلیل|به ?دلیل|وجه|برنده شده)\s*\S*\s*$", head[max(0, m.start() - 22):m.start()])
                    for m in HOLDING_HEAD_RE.finditer(head))
     out = {"holding": bool(HOLDING_RE.search(t) or head_hit), "paint": None, "bodywork": False, "clean_claim": False,
-           "cabin": False, "replaced": False, "evidence": []}
+           "cabin": False, "replaced": False, "swap_only": False, "evidence": []}
     zones = set()
     for cl in _CLAUSE_SPLIT.split(t):
         cl = cl.strip()
@@ -309,10 +314,12 @@ def read_description(desc, title=""):
             continue
         if _CLEAN_CLAIM.search(cl):
             out["clean_claim"] = True
+        if _SWAP_ONLY.search(cl):
+            out["swap_only"] = True
+        if _CABIN.search(cl) and not _NEG_REPL.search(cl):
+            out["cabin"] = True; out["cabin_text"] = out.get("cabin_text") or cl[:50]
         if _NEG_CLAUSE.search(cl):
             continue
-        if _CABIN.search(cl):
-            out["cabin"] = True; out["cabin_text"] = out.get("cabin_text") or cl[:50]
         if _PAINT_ALL.search(cl):
             out["paint"] = "all"; out["evidence"].append(cl[:60]); continue
         if _BODYWORK.search(cl):
@@ -457,6 +464,16 @@ def prune_old(db, now, days):
     return len(ids)
 
 
+def exclude_implausible(db, floor):
+    """Ads whose price is a placeholder (10 000, 2 290 000 ... when the seller hides the price) must not be peers."""
+    if not floor:
+        return 0
+    n = db.execute("UPDATE listings SET excluded=1 WHERE last_price IS NOT NULL AND last_price<? AND COALESCE(excluded,0)=0",
+                   (floor,)).rowcount
+    db.commit()
+    return n
+
+
 def cleanup_db(db, an, now, force=False):
     """One-time (PRAGMA user_version < 3) tidy-up of the stored ads with the current rules:
     1) re-read every stored description (holding ads, replaced cabin, paint/bodywork, PDR);
@@ -464,7 +481,7 @@ def cleanup_db(db, an, now, force=False):
     Returns a dict of counters."""
     if not force and db.execute("PRAGMA user_version").fetchone()[0] >= 3:
         return None
-    stats = {"reparsed": 0, "holding": 0, "cabin": 0, "replaced": 0, "body_changed": 0, "excluded": 0, "fuel_set": 0}
+    stats = {"reparsed": 0, "holding": 0, "cabin": 0, "replaced": 0, "swap": 0, "body_changed": 0, "excluded": 0, "fuel_set": 0}
     for lid, title, desc in db.execute("SELECT id, title, description FROM listings WHERE fuel IS NULL").fetchall():
         db.execute("UPDATE listings SET fuel=? WHERE id=?", (fuel_of(title, desc), lid))
         stats["fuel_set"] += 1
@@ -482,6 +499,8 @@ def cleanup_db(db, an, now, force=False):
             add.append(f"{CABIN_FLAG} ({info['cabin_text']})"); stats["cabin"] += 1
         elif info.get("replaced") and REPLACED_FLAG not in fl and CABIN_FLAG not in fl:
             add.append(f"{REPLACED_FLAG} ({info['replaced_text']})"); stats["replaced"] += 1
+        if info.get("swap_only") and SWAP_FLAG not in fl:
+            add.append(SWAP_FLAG); stats["swap"] += 1
         new_body, note = body_from_description(body, info)
         if note and new_body != body:
             stats["body_changed"] += 1
@@ -741,6 +760,7 @@ def fetch_details(links, description_selector="", delay_range=(8, 20)):
 
 HOLDING_FLAG = "هلدینگ/پیش‌فروش"
 CABIN_FLAG = "اتاق تعویض"
+SWAP_FLAG = "فقط معاوضه"
 REPLACED_FLAG = "قطعه تعویض"
 
 
@@ -768,6 +788,8 @@ def parse_detail(title, detail, desc_priority=True):
             flags.append(f"{CABIN_FLAG} ({info['cabin_text']})")
         elif info.get("replaced"):
             flags.append(f"{REPLACED_FLAG} ({info['replaced_text']})")
+        if info.get("swap_only"):
+            flags.append(SWAP_FLAG)
     ld = detail.get("ld") or {}
     year = parse_year(f.get("year"))
     if year is None and ld.get("productionDate"):
