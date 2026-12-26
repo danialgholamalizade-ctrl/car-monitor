@@ -104,7 +104,18 @@ def passes_filters(item, s):
     return s.get("min_price", 0) <= p <= s.get("max_price_cap", 10**13)
 
 
-def process(search, items, db, notify, now=None):
+def below_median(db, lid, an, now):
+    """True only if the ad's (already updated) price is under the median of its comparable ads."""
+    keys = ("id", "price", "model_key", "year", "km", "body", "fuel")
+    row = db.execute("SELECT id, last_price, model_key, year, km, body, fuel FROM listings WHERE id=?", (lid,)).fetchone()
+    rec = dict(zip(keys, row))
+    if not rec["model_key"] or rec["year"] is None or rec["km"] is None:
+        return False  # ad details not read: there is nothing to compare with
+    a, _ = analysis.evaluate(db, rec, an, now)
+    return bool(a) and rec["price"] < a["median"]
+
+
+def process(search, items, db, notify, now=None, an=None):
     """Store items and emit alerts through notify(kind, search, item, extra). Returns counts."""
     now = now or datetime.now().isoformat(timespec="seconds")
     name = search["name"]
@@ -167,6 +178,8 @@ def process(search, items, db, notify, now=None):
                     elif analysis.is_damaged(info.get("body"), info.get("chassis"), info.get("flags")) or \
                             analysis.HOLDING_FLAG in (info.get("flags") or ""):
                         why = "damaged / replaced part / holding ad"
+                    elif an is not None and not below_median(db, lid, an, now):
+                        why = "new price is not below the peer median (or too few comparable ads)"
                     if why:
                         print(f"[{name}] drop alert skipped ({why}): {it['title'][:40]}")
                         continue
@@ -547,7 +560,7 @@ def main():
                 print(f"  {fmt_toman(x['price']) if x['price'] else 'no price':>22} | {x['title'][:50]} | {x['link']}")
             continue
         stamp = datetime.now().isoformat(timespec="seconds")
-        res = process(s, items, db, notify, now=stamp)
+        res = process(s, items, db, notify, now=stamp, an=an)
         print(f"[{s['name']}] new={res['new']} drops={res['drops']}" + (" (first run: seeded, no alerts)" if res["first_run"] else ""))
         if an["enabled"]:
             try:
