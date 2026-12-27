@@ -44,7 +44,7 @@ DEFAULTS = {
     "keep_days": 0,                 # (config.json: 60) ads not seen for this many days are deleted from the database (0 = keep everything)
 }
 
-DAMAGE_WORDS = ("تصادف", "ضربه", "اوراق", "اتاق تعویض", "قطعه تعویض", "فقط معاوضه")
+DAMAGE_WORDS = ("تصادف", "ضربه", "اوراق", "اتاق تعویض", "قطعه تعویض", "فقط معاوضه", "سقف رنگ", "آسیب شاسی")
 
 
 def is_damaged(body, chassis, flags):
@@ -255,14 +255,41 @@ _NEG_CLAUSE = re.compile(r"بدون|\bنه\b|بی ?(?:رنگ|صافکاری)|ن�
 _PAINT_ALL = re.compile(r"دور ?رنگ|تمام ?رنگ|کامل ?رنگ|رنگ ?کامل|فول ?رنگ")
 _PAINT_POS = re.compile(r"(?<!کم)رنگ ?(?:شده|شدگی|دار|خورده)|(?:\d+|دو|سه|چهار|پنج|شش)\s*تی?[کی]ه\s*رنگ|لکه ?رنگ|پلیسه|رنگ ?(?:\S+\s+){0,3}(?:تعویض|عوض)")
 _PANEL = "(?:" + "|".join(PANELS) + ")"
-_PANEL_NEAR_PAINT = re.compile(_PANEL + r"\S*(?:\s+\S+){0,4}?\s+(?<!کم)رنگ(?!\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه))"
-                                 r"|(?<!کم)رنگ(?!\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه))"
+_PANEL_NEAR_PAINT = re.compile(_PANEL + r"\S*(?:\s+\S+){0,4}?\s+(?<!کم)رنگ(?!\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|ابی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه))"
+                                 r"|(?<!کم)رنگ(?!\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|ابی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه))"
                                  r"(?:\s+\S+){0,4}?\s+" + _PANEL)
-_COLOR_AFTER = re.compile(r"رنگ\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه)")
+_COLOR_AFTER = re.compile(r"رنگ\s*(?:سفید|مشکی|خاکستری|نقره|قرمز|آبی|ابی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه)")
 _BODYWORK = re.compile(r"صافکاری|ضربه ?خور|ترمیم|\bpdr\b|پی ?دی ?(?:آر|ار)", re.I)   # PDR (paintless dent repair) counts as bodywork
 # 'اتاق تعویض' (replaced body shell), 'تعویض اتاق', 'اتاق 85' ...: a seriously repaired car
-_CABIN = re.compile(r"اتاق\s*(?:\S+\s+){0,2}?(?:تعویض|عوض|تعویضی)|(?:تعویض|عوض)\s*(?:\S+\s+)?اتاق|اتاق\s*\d+")
+_CABIN = re.compile(r"اتاق\s*(?:\S+\s+){0,2}?(?:تعویض|عوض|تعویضی)|(?:تعویض|عوض)\s*(?:\S+\s+)?اتاق|اتاق\s*\d+"
+                    r"|اتاقش\s+(?:\S+\s+){0,7}?(?:تعویض|عوض)|اتاق\S*\s+(?:\S+\s+){0,6}?قانونی\s+(?:تعویض|عوض)")
 _CLEAN_CLAIM = re.compile(r"(?:بدون|بی) ?(?:هیچ ?)?(?:رنگ|صافکاری)|رنگ ?ندار[دهن]|هیچ ?(?:رنگ|صافکاری)ی? ?ندار|رنگ ?نشده")
+
+
+# ---- statements that must count even when the same sentence also says 'فابریک' / 'بدون' about something else
+_COLOURS = r"سفید|مشکی|خاکستری|نقره|قرمز|آبی|ابی|سبز|بژ|طوسی|زرد|نارنجی|قهوه|کرم|مسی|سورمه"
+# a gap of a few words that does not turn the statement into a "not painted / healthy" one
+_GAP = r"(?:(?!بدون|فابریک|سالم|پلم[پب]|بی\b|اصل|" + _COLOURS + r")\S+[\s\u200c]+){0,6}?"
+_NOT_AFTER = re.compile(r"ندار|نداشت|نیست|نشده|نکرده|نخورده|ندیده")
+_CHASSIS_HIT = re.compile(r"شاسی\S*[\s\u200c]+" + _GAP + r"(?:ضربه|خوردگی|خورده|جوشکاری|آسیب)")
+_ROOF_PAINT = re.compile(r"(?<![^\s،(])(?<!غیر )(?<!جز )سقف\S*[\s\u200c]+(?:(?!\S*(?:بدون|فابریک|سالم|پلم|اصل|شرط|" + _COLOURS +
+                         r")|بی\b|دور|تمام)\S+[\s\u200c]+){0,5}?(?<!کم)(?:رنگ|آبرنگ|ابرنگ)"
+                         r"(?![\s\S]{0,20}?(?:فابریک|اصل|کارخان|کارخون|خودش))(?!\s*(?:" + _COLOURS + r"))")
+_PANEL_PAINTED = re.compile(r"(?:درب|کاپوت|گلگیر|کلگیر|صندوق|ستون|رکاب)\S*[\s\u200c]+" + _GAP +
+                            r"(?:(?<!کم)رنگ ?(?:شده|خورده)|[آا]برنگ)")
+_HAND_PAINT = re.compile(r"کف ?دست\s*(?:\S+\s+)?رنگ")
+_TWO_COLOUR = re.compile(r"(?<!داشبورد )(?<!داشبرد )(?<!داخل )(?<!رینگ )(?<!\S)دورنگ(?!\s*(?:" + _COLOURS + r"))")   # common spelling of 'دوررنگ'
+
+
+def _stated(rx, cl):
+    """The first match of `rx` in the clause that is not negated right before or right after it."""
+    for m in rx.finditer(cl):
+        if re.search(r"بدون|\bنه\b|هیچ", cl[max(0, m.start() - 10):m.start()]):
+            continue
+        if _NOT_AFTER.search(cl[m.end():m.end() + 18]):
+            continue
+        return m
+    return None
 
 
 # ---- "تعویض" rule: an ad that says some part was replaced (door, hood, engine ...) is never alerted nor used as a peer.
@@ -318,7 +345,16 @@ def read_description(desc, title=""):
             out["swap_only"] = True
         if _CABIN.search(cl) and not _NEG_REPL.search(cl):
             out["cabin"] = True; out["cabin_text"] = out.get("cabin_text") or cl[:50]
+        if _stated(_CHASSIS_HIT, cl):
+            out["chassis_hit"] = out.get("chassis_hit") or cl[:50]
+        if _stated(_ROOF_PAINT, cl):
+            out["roof_paint"] = out.get("roof_paint") or cl[:50]
+        if _stated(_TWO_COLOUR, cl):
+            out["paint"] = "all"; out["evidence"].append(cl[:60]); continue
         if _NEG_CLAUSE.search(cl):
+            m = _stated(_PANEL_PAINTED, cl) or _stated(_HAND_PAINT, cl)
+            if m:
+                zones.add(m.group(0)[:20]); out["evidence"].append(m.group(0)[:60])
             continue
         if _PAINT_ALL.search(cl):
             out["paint"] = "all"; out["evidence"].append(cl[:60]); continue
@@ -326,7 +362,8 @@ def read_description(desc, title=""):
             out["bodywork"] = True; out["evidence"].append(cl[:60])
         if "رنگ" not in cl:
             continue
-        near = _PANEL_NEAR_PAINT.search(cl)
+        extra = _stated(_PANEL_PAINTED, cl) or _stated(_HAND_PAINT, cl)
+        near = _PANEL_NEAR_PAINT.search(cl) or extra
         pos = _PAINT_POS.search(cl)
         if near or (pos and not _COLOR_AFTER.search(cl[pos.start():pos.end() + 12])):
             hits = {p for p in PANELS if p in cl}
@@ -788,6 +825,10 @@ def parse_detail(title, detail, desc_priority=True):
             flags.append(f"{CABIN_FLAG} ({info['cabin_text']})")
         elif info.get("replaced"):
             flags.append(f"{REPLACED_FLAG} ({info['replaced_text']})")
+        if info.get("chassis_hit"):
+            flags.append(f"آسیب شاسی ({info['chassis_hit']})")
+        if info.get("roof_paint"):
+            flags.append(f"سقف رنگ‌دار ({info['roof_paint']})")
         if info.get("swap_only"):
             flags.append(SWAP_FLAG)
     ld = detail.get("ld") or {}
