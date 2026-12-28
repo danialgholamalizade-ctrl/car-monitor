@@ -900,7 +900,7 @@ def format_alert(search, title, link, price, rec, a):
     return "\n".join(L)
 
 
-def run(db, search, now, an, send, fetcher=fetch_details):
+def run(db, search, now, an, send, fetcher=fetch_details, picks=None):
     """Open details for new ads, then alert on those clearly cheaper than their peers."""
     pending = db.execute(
         "SELECT id, link, title, COALESCE(detail_tries, 0), year, km FROM listings "
@@ -968,6 +968,8 @@ def run(db, search, now, an, send, fetcher=fetch_details):
                 continue  # delivery failed: leave it unalerted so the next run sends it again
             db.execute("UPDATE listings SET alerted=1 WHERE id=?", (rec["id"],))
             alerts += 1
+            if picks is not None:  # candidates for the free WhatsApp channel
+                picks.append((rec, a))
     db.commit()
     print(f"[{search['name']}] peer analysis: {len(rows)} ads checked, {alerts} alerts")
     return alerts

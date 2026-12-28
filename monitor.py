@@ -31,6 +31,7 @@ from pathlib import Path
 
 import analysis
 import reports
+import whatsapp
 
 BASE = Path(__file__).resolve().parent
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
@@ -545,6 +546,7 @@ def main():
         tidy(db, an)
 
     notify = make_notifier()
+    picks = []
     for i, s in enumerate(x for x in cfg["searches"] if x.get("enabled", True)):
         if i:
             time.sleep(random.uniform(5, 15))  # be polite: space out requests
@@ -564,10 +566,12 @@ def main():
         print(f"[{s['name']}] new={res['new']} drops={res['drops']}" + (" (first run: seeded, no alerts)" if res["first_run"] else ""))
         if an["enabled"]:
             try:
-                analysis.run(db, s, stamp, an, send_text)
+                analysis.run(db, s, stamp, an, send_text, picks=picks)
             except Exception as e:  # analysis problems must never break price tracking
                 print(f"[{s['name']}] analysis failed: {e}", file=sys.stderr)
         flush_sent(db)
+
+    whatsapp.post_one(db, picks)  # at most one ad per run; does nothing without WHAPI_TOKEN
 
 
 if __name__ == "__main__":
