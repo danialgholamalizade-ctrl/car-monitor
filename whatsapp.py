@@ -1,5 +1,5 @@
-"""Free WhatsApp channel (showcase): at most ONE ad per run, only 7-10% below comparable ads.
-Uses Whapi.cloud. Needs WHAPI_TOKEN and WHATSAPP_CHANNEL_ID; without them nothing happens.
+"""Free WhatsApp showcase: ads from 2 billion toman, 8-10% below comparable ads (no Pride), sent 2 hours
+after Telegram, 09:00-21:00 Tehran time. Uses Whapi.cloud; needs WHAPI_TOKEN and WHATSAPP_CHANNEL_ID.
 Any failure here is only printed: it never affects Telegram or price tracking."""
 import os
 import sys
@@ -9,16 +9,27 @@ import requests
 
 import analysis as A
 
-MIN_PCT, MAX_PCT = 7, 10
-MIN_GAP = timedelta(minutes=25)  # manual runs must not add extra posts
-FOOTER = ("📡 پیشنهادهای کامل‌تر، با تخفیف‌های بیشتر، در کانال تلگرام رادارو\n"
-          "۷ روز رایگان: https://t.me/RadaroJoinBot")
+MIN_PCT, MAX_PCT = 8, 10
+MIN_PRICE = 2_000_000_000        # toman
+DELAY = timedelta(hours=2)        # paying subscribers see every ad first
+EXPIRE = timedelta(hours=16)      # older queued ads are dropped (evening finds can go out next morning)
+MIN_GAP = timedelta(minutes=25)   # one post per run
+OPEN_HOUR, CLOSE_HOUR = 9, 21     # Tehran time
+TEHRAN = timedelta(hours=3, minutes=30)
+TIPS = [  # one per post, in turn
+    "⭐ مشترک‌های ویژهٔ تلگرام، آگهی‌های بالای ۱۰٪ تخفیف را هم می‌بینند.",
+    "⭐ مشترک‌های ویژهٔ تلگرام، آگهی‌ها را حداقل ۲ ساعت زودتر می‌بینند.",
+    "⭐ رادارو در تلگرام ۲۴ ساعت شبانه‌روز فعال است.",
+    "⭐ دیوار و باما هر نیم ساعت بررسی می‌شوند.",
+    "⭐ مشترک‌های ویژهٔ تلگرام، همهٔ آگهی‌های مناسبِ زیر قیمت را می‌بینند.",
+]
+LINK_LINE = "۷ روز اول رایگان است؛ ربات تلگرامی رادارو را امتحان کنید (لینک در توضیحات گروه)."
 
 
-def choose(picks):
-    """The biggest discount inside the range (as shown to the reader); family-wide comparisons are left out."""
-    ok = [(r, a) for r, a in picks if MIN_PCT <= round(a["discount"] * 100) <= MAX_PCT and not a.get("coarse")]
-    return max(ok, key=lambda p: p[1]["discount"]) if ok else None
+def eligible(rec, a):
+    """Price and discount (as shown to the reader) inside the range; no Pride, no family-wide comparisons."""
+    return (rec["price"] >= MIN_PRICE and "پراید" not in rec["title"]
+            and MIN_PCT <= round(a["discount"] * 100) <= MAX_PCT and not a.get("coarse"))
 
 
 def format_post(rec, a):
@@ -33,8 +44,18 @@ def format_post(rec, a):
         L.append(f"بدنه: {rec['body']}")
     if rec.get("flags"):
         L.append(f"⚠️ ریسک: {rec['flags']}")
-    L += ["", f"🔗 {rec['link']}", "", FOOTER]
+    L += ["", f"🔗 {rec['link']}"]
     return "\n".join(L)
+
+
+def footer(n):
+    return "\n".join([TIPS[n % len(TIPS)], "", LINK_LINE])
+
+
+def still_valid(db, listing_id, price):
+    """Not reported/excluded or removed since it was queued, and the price is unchanged."""
+    row = db.execute("SELECT COALESCE(excluded,0), last_price FROM listings WHERE id=?", (listing_id,)).fetchone()
+    return bool(row) and not row[0] and row[1] in (None, price)
 
 
 def post_one(db, picks, now=None):
@@ -42,25 +63,48 @@ def post_one(db, picks, now=None):
     if not token or not channel:
         return False
     try:
-        best = choose(picks)
-        if not best:
-            print("whatsapp: no ad in the 7-10% range in this run")
-            return False
         now = now or datetime.utcnow()
         db.execute("CREATE TABLE IF NOT EXISTS wa_sent(listing_id TEXT PRIMARY KEY, sent_at TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS wa_queue(listing_id TEXT PRIMARY KEY, queued_at TEXT, "
+                   "price INTEGER, discount REAL, body TEXT)")
+        for rec, a in picks:
+            if eligible(rec, a):
+                db.execute("INSERT OR IGNORE INTO wa_queue VALUES(?,?,?,?,?)",
+                           (rec["id"], now.isoformat(timespec="seconds"), rec["price"], a["discount"],
+                            format_post(rec, a)))
+        db.execute("DELETE FROM wa_queue WHERE queued_at<?", ((now - EXPIRE).isoformat(timespec="seconds"),))
+        db.commit()
+
+        local = now + TEHRAN
+        if not OPEN_HOUR <= local.hour < CLOSE_HOUR:
+            print("whatsapp: outside sending hours")
+            return False
         last = db.execute("SELECT MAX(sent_at) FROM wa_sent").fetchone()[0]
         if last and now - datetime.fromisoformat(last) < MIN_GAP:
+            print("whatsapp: waiting between posts")
             return False
-        r = requests.post("https://gate.whapi.cloud/messages/text",
-                          headers={"authorization": f"Bearer {token}", "accept": "application/json"},
-                          json={"to": channel, "body": format_post(*best)}, timeout=30)
-        if not r.ok:
-            print(f"whatsapp: send failed (HTTP {r.status_code}): {r.text[:200]}", file=sys.stderr)
-            return False
-        db.execute("INSERT OR REPLACE INTO wa_sent VALUES(?,?)", (best[0]["id"], now.isoformat(timespec="seconds")))
-        db.commit()
-        print("whatsapp: one ad posted")
-        return True
+
+        ripe = db.execute("SELECT listing_id, price, body FROM wa_queue WHERE queued_at<=? ORDER BY discount DESC",
+                          ((now - DELAY).isoformat(timespec="seconds"),)).fetchall()
+        for listing_id, price, body in ripe:
+            if not still_valid(db, listing_id, price):
+                db.execute("DELETE FROM wa_queue WHERE listing_id=?", (listing_id,))
+                db.commit()
+                continue
+            n = db.execute("SELECT COUNT(*) FROM wa_sent").fetchone()[0]
+            r = requests.post("https://gate.whapi.cloud/messages/text",
+                              headers={"authorization": f"Bearer {token}", "accept": "application/json"},
+                              json={"to": channel, "body": body + "\n\n" + footer(n)}, timeout=30)
+            if not r.ok:
+                print(f"whatsapp: send failed (HTTP {r.status_code}): {r.text[:200]}", file=sys.stderr)
+                return False
+            db.execute("INSERT OR REPLACE INTO wa_sent VALUES(?,?)", (listing_id, now.isoformat(timespec="seconds")))
+            db.execute("DELETE FROM wa_queue WHERE listing_id=?", (listing_id,))
+            db.commit()
+            print("whatsapp: one ad posted")
+            return True
+        print(f"whatsapp: nothing ready ({db.execute('SELECT COUNT(*) FROM wa_queue').fetchone()[0]} queued)")
+        return False
     except Exception as e:
         print(f"whatsapp: failed: {type(e).__name__}", file=sys.stderr)
         return False
