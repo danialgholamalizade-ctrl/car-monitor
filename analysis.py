@@ -54,6 +54,7 @@ def is_damaged(body, chassis, flags):
 
 
 # ---------- heavily repainted cars: never alerted, never used as peers ----------
+PAINT_FLOOR = (("رنگ شدگی در 1", 0.95), ("رنگ شدگی در 2", 0.91))  # least discount a painted car gets
 HEAVY_PANELS = 3   # this many painted areas (or more) is too much; 1 or 2 are fine
 _HEAVY_BODY = re.compile(r"دور ?رنگ|دورنگ|تمام ?رنگ|کامل ?رنگ|رنگ ?کامل|فول ?رنگ")
 _PAINT_AREAS = re.compile(r"رنگ ?شدگی در (\d+) ناحیه")
@@ -284,6 +285,7 @@ HOLDING_RE = re.compile(r"هلدینگ|پیش ?فروش|نوبت تحویل|مد
 HOLDING_HEAD_RE = re.compile(r"حواله|ثبت ?نام|هلدینگ|پیش ?فروش")
 PANELS = ("درب", "کاپوت", "گلگیر", "کلگیر", "سقف", "صندوق", "سپر", "ستون", "رکاب")
 _CLAUSE_SPLIT = re.compile(r"[\n.،؛;!؟?|•\-–—]+|\s{2,}")
+_REST = re.compile(r"\s(?=(?:ما ?با ?قی|ما ?بقی|باقی|بقیه)(?!\S))")
 _NEG_CLAUSE = re.compile(r"بدون|\bنه\b|بی ?(?:رنگ|صافکاری)|ندار[دهن]|نداشته|نشده|نخورده|نکرده|نیست|فابریک|اصل|کارخانه")
 _PAINT_ALL = re.compile(r"دور ?رنگ|تمام ?رنگ|کامل ?رنگ|رنگ ?کامل|فول ?رنگ")
 _PAINT_POS = re.compile(r"(?<!کم)رنگ ?(?:شده|شدگی|دار|خورده)|(?:\d+|دو|سه|چهار|پنج|شش)\s*تی?[کی]ه\s*رنگ|لکه ?رنگ|پلیسه|رنگ ?(?:\S+\s+){0,3}(?:تعویض|عوض)")
@@ -368,7 +370,7 @@ def read_description(desc, title=""):
     out = {"holding": bool(HOLDING_RE.search(t) or head_hit), "paint": None, "bodywork": False, "clean_claim": False,
            "cabin": False, "replaced": False, "swap_only": False, "evidence": []}
     zones = set()
-    for cl in _CLAUSE_SPLIT.split(t):
+    for cl in _CLAUSE_SPLIT.split(_REST.sub(". ", t)):
         cl = cl.strip()
         if not cl:
             continue
@@ -748,6 +750,15 @@ def evaluate(db, rec, an, now):
                 a["discount"] = (a["median"] - rec["price"]) / a["median"]
     elif a is not None and adjust and grp != "clean":
         a["same_body"] = rec.get("body")
+    floor = next((f for p, f in PAINT_FLOOR if adjust and grp.startswith(p)), None) if grp else None
+    if a and floor:
+        clean_rows = get_peer_rows_full(db, rec, an, now, group="clean")
+        c = assess(rec["price"], [r[0] for r in clean_rows], an["min_peers"])
+        if c and a["median"] > c["median"] * floor:  # the data says paint costs less than the minimum: use the minimum
+            c["clean_median"], c["body_factor"], c["factor_source"] = c["median"], floor, "table"
+            c["median"] *= floor
+            c["discount"] = (c["median"] - rec["price"]) / c["median"]
+            a, rows = c, clean_rows
     if a is None and an.get("use_coarse"):
         rows = get_peer_rows_full(db, rec, an, now, coarse=True, group=grp)
         a = assess(rec["price"], [r[0] for r in rows], an["coarse_min_peers"])
