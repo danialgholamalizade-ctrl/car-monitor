@@ -53,6 +53,39 @@ def is_damaged(body, chassis, flags):
     return any(w in t for w in DAMAGE_WORDS)
 
 
+# ---------- heavily repainted cars: never alerted, never used as peers ----------
+HEAVY_PANELS = 3   # this many painted areas (or more) is too much; 1 or 2 are fine
+_HEAVY_BODY = re.compile(r"دور ?رنگ|دورنگ|تمام ?رنگ|کامل ?رنگ|رنگ ?کامل|فول ?رنگ")
+_PAINT_AREAS = re.compile(r"رنگ ?شدگی در (\d+) ناحیه")
+
+
+def is_heavy_paint(body, description=None, title=None):
+    """Two-tone / fully repainted, or paint in HEAVY_PANELS or more areas. 'چند لکه رنگ' is NOT counted."""
+    t = norm(body)
+    m = _PAINT_AREAS.search(t)
+    if _HEAVY_BODY.search(t) or (m and int(m.group(1)) >= HEAVY_PANELS):
+        return True
+    # in free text, count it only when the phrase is about the car, not one panel ('گلگیر دوررنگ' is one area)
+    for cl in _CLAUSE_SPLIT.split(norm(description or "")):
+        cl = re.sub(r"رنگ ?کاملا|داش ?بو?رد\S* ?دو ?ر?نگ", " ", cl)  # 'رنگ کاملا فابریک', two-tone dashboard
+        if _stated(_HEAVY_BODY, cl) and not (_NEG_CLAUSE.search(cl) or re.search(_PANEL, cl) or "قیمت" in cl):
+            return True
+    return False
+
+
+def drop_heavy_paint(db):
+    """Mark heavily repainted ads excluded (rows stay, so the same ad is not collected and alerted again)."""
+    n = 0
+    for lid, body, desc, title in db.execute(
+            "SELECT id, body, description, title FROM listings WHERE COALESCE(excluded,0)=0").fetchall():
+        if is_heavy_paint(body, desc, title):
+            db.execute("UPDATE listings SET excluded=1, alerted=CASE WHEN alerted=0 THEN 2 ELSE alerted END "
+                       "WHERE id=?", (lid,))
+            n += 1
+    db.commit()
+    return n
+
+
 NEW_COLUMNS = {
     "model_key": "TEXT", "year": "INTEGER", "km": "INTEGER", "color": "TEXT", "engine": "TEXT",
     "body": "TEXT", "chassis": "TEXT", "flags": "TEXT", "description": "TEXT",
@@ -938,6 +971,7 @@ def run(db, search, now, an, send, fetcher=fetch_details, picks=None):
                   f"runs (up to {MAX_DETAIL_TRIES} attempts). If it keeps happening, check them with --inspect-ad",
                   file=sys.stderr)
 
+    drop_heavy_paint(db)  # before any comparison, so these ads are not peers either
     alerts = 0
     # ads seen in the last 24 hours are (re)checked: this retries failed Telegram sends and lets an ad that had
     # too few peers earlier be evaluated again once more peers have been collected
@@ -946,7 +980,7 @@ def run(db, search, now, an, send, fetcher=fetch_details, picks=None):
     rows = db.execute(
         "SELECT id, title, link, last_price, model_key, year, km, color, engine, body, chassis, flags, description, fuel "
         f"FROM listings WHERE search=? AND {cond} AND alerted=0 AND details_at IS NOT NULL "
-        "AND model_key IS NOT NULL", (search["name"], arg)).fetchall()
+        "AND model_key IS NOT NULL AND COALESCE(excluded,0)=0", (search["name"], arg)).fetchall()
     keys = ("id", "title", "link", "price", "model_key", "year", "km", "color", "engine", "body", "chassis",
             "flags", "description", "fuel")
     for row in rows:

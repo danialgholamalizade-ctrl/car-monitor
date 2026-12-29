@@ -110,6 +110,8 @@ def below_median(db, lid, an, now):
     keys = ("id", "price", "model_key", "year", "km", "body", "fuel")
     row = db.execute("SELECT id, last_price, model_key, year, km, body, fuel FROM listings WHERE id=?", (lid,)).fetchone()
     rec = dict(zip(keys, row))
+    if analysis.is_heavy_paint(rec["body"]):
+        return False  # heavily repainted: no price-drop alert either
     if not rec["model_key"] or rec["year"] is None or rec["km"] is None:
         return False  # ad details not read: there is nothing to compare with
     a, _ = analysis.evaluate(db, rec, an, now)
@@ -482,6 +484,15 @@ def tidy(db, an):
                                 os.environ.get("TELEGRAM_CHAT_ID"), os.environ.get("TELEGRAM_BOT_TOKEN"), now=stamp)
     except Exception as e:
         print(f"[reports] failed: {e}", file=sys.stderr)
+    try:
+        n = analysis.drop_heavy_paint(db)
+        deleted, failed = reports.remove_alerts(db, analysis.is_heavy_paint, os.environ.get("TELEGRAM_CHAT_ID"),
+                                                os.environ.get("TELEGRAM_BOT_TOKEN"),
+                                                os.environ.get("TELEGRAM_ADMIN_ID", "").strip() or None)
+        if n or deleted or failed:
+            print(f"[paint] excluded {n} ads, deleted {deleted} channel messages, {len(failed)} left for the admin")
+    except Exception as e:
+        print(f"[paint] failed: {e}", file=sys.stderr)
 
 
 def report(db):

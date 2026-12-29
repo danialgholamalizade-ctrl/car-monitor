@@ -9,6 +9,7 @@ A plain text message from the admin after a forward (or a reply to the forwarded
 import hashlib
 import re
 import sys
+import time
 from datetime import datetime
 
 
@@ -44,6 +45,46 @@ def record_sent(db, sent, now=None):
             db.execute("INSERT OR REPLACE INTO sent_alerts(listing_id, message_id, sent_at) VALUES(?,?,?)",
                        (listing_id(link), int(mid), now))
     db.commit()
+
+
+def remove_alerts(db, is_unwanted, channel_id, token, admin_id=None, api=None):
+    """Delete channel messages of ads that are now unwanted. is_unwanted(body, description, title) -> bool.
+    Messages Telegram refuses to delete are listed to the admin once, to be removed by hand."""
+    if not (channel_id and token):
+        return 0, []
+    ensure(db)
+    if api is None:
+        import requests
+
+        def api(method, payload):
+            r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=30)
+            data = r.json()
+            if not data.get("ok"):
+                raise RuntimeError(data.get("description", f"HTTP {r.status_code}"))
+            return data["result"]
+    rows = db.execute("SELECT s.listing_id, s.message_id, l.link, l.body, l.description, l.title "
+                      "FROM sent_alerts s JOIN listings l ON l.id=s.listing_id").fetchall()
+    deleted, failed = 0, []
+    for lid, mid, link, body, desc, title in rows:
+        if not is_unwanted(body, desc, title):
+            continue
+        try:
+            api("deleteMessage", {"chat_id": channel_id, "message_id": mid})
+            deleted += 1
+        except Exception as e:
+            print(f"[paint] could not delete channel message {mid}: {e}", file=sys.stderr)
+            failed.append(link)
+        db.execute("DELETE FROM sent_alerts WHERE listing_id=?", (lid,))  # try each message only once
+        db.commit()
+        time.sleep(0.5)
+    if failed and admin_id:
+        for i in range(0, len(failed), 20):
+            try:
+                api("sendMessage", {"chat_id": admin_id, "disable_web_page_preview": True,
+                                    "text": "این آگهی‌های پررنگ رو دستی از کانال پاک کن:\n\n" + "\n".join(failed[i:i + 20])})
+            except Exception as e:
+                print(f"[paint] could not tell the admin: {e}", file=sys.stderr)
+    return deleted, failed
 
 
 def ad_link_of(msg):
